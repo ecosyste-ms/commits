@@ -49,6 +49,33 @@ class ApiV1RepositoriesControllerTest < ActionDispatch::IntegrationTest
     assert_redirected_to api_v1_host_repositories_path(@host.name)
   end
 
+  test 'sort repositories by an allowed field and direction' do
+    smaller = @host.repositories.create!(full_name: 'ecosyste-ms/smaller', last_synced_at: 1.day.ago, total_commits: 50)
+
+    get api_v1_host_repositories_path(host_id: @host.name, sort: 'total_commits', order: 'asc')
+
+    assert_response :success
+    assert_equal [smaller.full_name, @repository.full_name], response.parsed_body.pluck('full_name')
+  end
+
+  test 'fall back to default sorting for an unknown repository sort field' do
+    smaller = @host.repositories.create!(full_name: 'ecosyste-ms/smaller', last_synced_at: 1.day.ago, total_commits: 50)
+
+    get api_v1_host_repositories_path(host_id: @host.name, sort: 'nonexistent', order: 'asc')
+
+    assert_response :success
+    assert_equal [smaller.full_name, @repository.full_name], response.parsed_body.pluck('full_name')
+  end
+
+  test 'fall back to descending order for an invalid repository sort direction' do
+    smaller = @host.repositories.create!(full_name: 'ecosyste-ms/smaller', last_synced_at: 1.day.ago, total_commits: 50)
+
+    get api_v1_host_repositories_path(host_id: @host.name, sort: 'total_commits', order: 'sideways')
+
+    assert_response :success
+    assert_equal [@repository.full_name, smaller.full_name], response.parsed_body.pluck('full_name')
+  end
+
   test 'get a repository for a host' do
     get api_v1_host_repository_path(host_id: @host.name, id: @repository.full_name)
     assert_response :success
