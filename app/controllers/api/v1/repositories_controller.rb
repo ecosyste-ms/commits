@@ -4,7 +4,7 @@ class Api::V1::RepositoriesController < Api::V1::ApplicationController
   skip_before_action :set_api_cache_headers, only: [:lookup, :ping]
 
   def index
-    scope = @host.repositories.visible.order('last_synced_at DESC').includes(:host)
+    scope = @host.repositories.visible.owner_visible.order('last_synced_at DESC').includes(:host)
     scope = scope.created_after(params[:created_after]) if params[:created_after].present?
     scope = scope.updated_after(params[:updated_after]) if params[:updated_after].present?
 
