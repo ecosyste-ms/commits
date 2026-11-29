@@ -16,6 +16,26 @@ class ApiV1RepositoriesControllerTest < ActionDispatch::IntegrationTest
     assert_equal actual_response.length, 1
   end
 
+  test 'list repositories leaves out repositories of hidden owners' do
+    @host.repositories.create!(full_name: 'hidden-owner/repo', last_synced_at: Time.now, total_commits: 10)
+    Owner.create!(host: @host, login: 'hidden-owner', hidden: true)
+
+    get api_v1_host_repositories_path(host_id: @host.name)
+
+    assert_response :success
+    assert_equal [@repository.full_name], response.parsed_body.pluck('full_name')
+  end
+
+  test 'list repositories leaves out repositories whose hidden owner login differs in case' do
+    @host.repositories.create!(full_name: 'hidden-owner/repo', last_synced_at: Time.now, total_commits: 10)
+    Owner.create!(host: @host, login: 'Hidden-Owner', hidden: true)
+
+    get api_v1_host_repositories_path(host_id: @host.name)
+
+    assert_response :success
+    assert_equal [@repository.full_name], response.parsed_body.pluck('full_name')
+  end
+
   test 'redirect uppercase host names to lowercase for repositories list' do
     get api_v1_host_repositories_path(host_id: @host.name.upcase)
     assert_response :moved_permanently
