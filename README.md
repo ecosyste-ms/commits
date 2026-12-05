@@ -12,6 +12,8 @@ The default rate limit for the API is 5000/req per hour based on your IP address
 
 Forks get commit and committer totals, but their individual commits are not stored, so the commits list for a fork is empty. The same applies to repositories with over 50,000 commits, 10 or fewer committers and a development distribution score below 0.1, which are almost always generated data such as proxy lists or status logs.
 
+To find every repository that contains a commit, pass its full 40 or 64 character SHA to `https://commits.ecosyste.ms/api/v1/commits/search?sha=:sha`. Results come from the stored commits, so they leave out forks and the generated-data repositories described above.
+
 ## Feeds
 
 Atom feeds are available for the list pages and are advertised with `<link rel="alternate">` tags in the HTML:
