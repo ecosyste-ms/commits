@@ -83,7 +83,9 @@ class Committer < ApplicationRecord
       elsif by_email
         if login && by_email.login != login
           begin
-            by_email.update!(login: login)
+            transaction(requires_new: true) do
+              by_email.update!(login: login)
+            end
           rescue ActiveRecord::RecordNotUnique
             existing = host.committers.find_by!(login: login)
             existing.merge!([by_email])
@@ -92,10 +94,12 @@ class Committer < ApplicationRecord
         end
         by_email
       else
-        begin
-          host.committers.create!(login: login, emails: email ? [email] : [])
-        rescue ActiveRecord::RecordNotUnique
-          host.committers.find_by!(login: login)
+        if login
+          host.committers.create_or_find_by(login: login) do |committer|
+            committer.emails = email ? [email] : []
+          end
+        else
+          host.committers.create!(emails: [email])
         end
       end
 
