@@ -549,7 +549,7 @@ class Repository < ApplicationRecord
       return login
     end
 
-    existing_login = Committer.email(email).to_a.first.try(:login)
+    existing_login = host.committers.email(email).to_a.first.try(:login)
     return existing_login if existing_login
     # TODO should be host agnostic
     commit = api_client.list_commits(full_name, author: email, per_page: 1).first
@@ -557,11 +557,7 @@ class Repository < ApplicationRecord
     login = commit.author.try(:login)
     REDIS.sadd('github_emails_nil', email) if login.nil?
     return nil if login.nil?
-    # find committer by login and add email to committer
-    committer = host.committers.create_or_find_by(login: login)
-    committer.emails = (committer.emails.to_a + [email]).uniq
-    committer.save
-    committer.login
+    Committer.find_or_create_for_identity(host: host, login: login, email: email).login
   rescue => e
     puts e
     nil
@@ -1580,12 +1576,11 @@ class Repository < ApplicationRecord
     return [] if committers.nil?
     grouped_committers = committers.map do |committer|
       next unless committer['login'].present? || committer['email'].present?
-    
-      c = host.committers.find_by(login: committer['login']) if committer['login'].present?
-      c ||= host.committers.email(committer['email']).to_a.first
-    
+
+      c = Committer.find_or_create_for_identity(host: host, login: committer['login'], email: committer['email'])
+
       next unless c
-    
+
       { committer_id: c.id, commit_count: committer['count'] }
     end.compact
     

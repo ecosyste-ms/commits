@@ -1151,6 +1151,74 @@ Co-authored-by: Claude <noreply@anthropic.com>" 2>&1`
     end
   end
 
+  context 'create_committer_join_records' do
+    should 'create records and contributions for email-only committers' do
+      @repository.update!(committers: [
+        { 'name' => 'Anonymous', 'email' => 'anon@example.com', 'login' => nil, 'count' => 7 }
+      ])
+
+      assert_difference 'Committer.count', 1 do
+        assert_difference 'Contribution.count', 1 do
+          @repository.create_committer_join_records
+        end
+      end
+
+      committer = @host.committers.find_by(login: nil)
+      assert_equal ['anon@example.com'], committer.emails
+      contribution = @repository.contributions.find_by(committer: committer)
+      assert_equal 7, contribution.commit_count
+    end
+
+    should 'combine counts for entries that resolve to the same login' do
+      @repository.update!(committers: [
+        { 'name' => 'Alice', 'email' => 'alice@example.com', 'login' => 'alice', 'count' => 5 },
+        { 'name' => 'Alice Work', 'email' => 'alice@work.example.com', 'login' => 'alice', 'count' => 3 }
+      ])
+
+      assert_difference 'Committer.count', 1 do
+        assert_difference 'Contribution.count', 1 do
+          @repository.create_committer_join_records
+        end
+      end
+
+      committer = @host.committers.find_by!(login: 'alice')
+      assert_equal %w[alice@example.com alice@work.example.com], committer.emails
+      assert_equal 8, @repository.contributions.find_by!(committer: committer).commit_count
+    end
+
+    should 'reuse an email-only record when its login is later known' do
+      existing = create(:committer, :no_login, host: @host, emails: ['anon@example.com'])
+      @repository.update!(committers: [
+        { 'name' => 'Anonymous', 'email' => 'anon@example.com', 'login' => 'alice', 'count' => 7 }
+      ])
+
+      assert_no_difference 'Committer.count' do
+        @repository.create_committer_join_records
+      end
+
+      existing.reload
+      assert_equal 'alice', existing.login
+      assert_equal 7, @repository.contributions.find_by!(committer: existing).commit_count
+    end
+
+    should 'create a host-scoped record when the API discovers a login' do
+      github = create(:host, :github)
+      other_host = create(:host)
+      repository = create(:repository, host: github)
+      create(:committer, host: other_host, login: 'elsewhere', emails: ['anon@example.com'])
+      client = mock('api_client')
+      commit = OpenStruct.new(author: OpenStruct.new(login: 'alice'))
+
+      REDIS.stubs(:sismember).with('github_emails_nil', 'anon@example.com').returns(false)
+      repository.stubs(:api_client).returns(client)
+      client.expects(:list_commits).with(repository.full_name, author: 'anon@example.com', per_page: 1).returns([commit])
+
+      assert_equal 'alice', repository.fetch_login('anon@example.com')
+      committer = github.committers.find_by!(login: 'alice')
+      assert_equal ['anon@example.com'], committer.emails
+    end
+  end
+
   context 'hidden committer redaction' do
     setup do
       @host.committers.create!(emails: ['hidden@example.com'], hidden: true)
