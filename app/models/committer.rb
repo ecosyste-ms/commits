@@ -1,3 +1,5 @@
+require 'digest'
+
 class Committer < ApplicationRecord
   def self.sortable_columns
     {
@@ -61,6 +63,58 @@ class Committer < ApplicationRecord
     end
     update_commits_count
     self
+  end
+
+  def self.find_or_create_for_identity(host:, login: nil, email: nil)
+    login = login.presence
+    email = email.presence
+    return unless login || email
+
+    transaction do
+      lock_email_identity(host, email) if email
+
+      by_login = host.committers.find_by(login: login) if login
+      by_email = host.committers.email(email).to_a.first if email
+
+      committer = if by_login && by_email && by_login != by_email
+        by_login.merge!([by_email])
+      elsif by_login
+        by_login
+      elsif by_email
+        if login && by_email.login != login
+          begin
+            transaction(requires_new: true) do
+              by_email.update!(login: login)
+            end
+          rescue ActiveRecord::RecordNotUnique
+            existing = host.committers.find_by!(login: login)
+            existing.merge!([by_email])
+            by_email = existing
+          end
+        end
+        by_email
+      else
+        if login
+          host.committers.create_or_find_by(login: login) do |committer|
+            committer.emails = email ? [email] : []
+          end
+        else
+          host.committers.create!(emails: [email])
+        end
+      end
+
+      if email && !committer.emails.to_a.include?(email)
+        committer.update!(emails: (committer.emails.to_a + [email]).uniq)
+      end
+
+      committer
+    end
+  end
+
+  def self.lock_email_identity(host, email)
+    key = Digest::SHA256.hexdigest("#{host.id}:#{email}").first(16).to_i(16)
+    key -= 2**64 if key >= 2**63
+    connection.execute("SELECT pg_advisory_xact_lock(#{key})")
   end
 
   def self.duplicate_groups
