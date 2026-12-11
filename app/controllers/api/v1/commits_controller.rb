@@ -1,5 +1,7 @@
 class Api::V1::CommitsController < Api::V1::ApplicationController
-  before_action :find_host
+  FULL_SHA = /\A(\h{40}|\h{64})\z/
+
+  before_action :find_host, only: [:index]
 
   def index
     repository_parts = params[:repository_id].split('/', -1)
@@ -30,5 +32,21 @@ class Api::V1::CommitsController < Api::V1::ApplicationController
 
     @pagy, @commits = pagy_countless(scope)
     fresh_when @commits, public: true
+  end
+
+  def search
+    sha = params[:sha].to_s.strip.downcase
+    unless sha.match?(FULL_SHA)
+      return render json: { error: 'sha must be a full 40 or 64 character commit SHA' }, status: :bad_request
+    end
+
+    scope = Commit.where(sha: sha)
+                  .joins(:repository)
+                  .merge(Repository.owner_visible)
+                  .includes(repository: :host)
+                  .order(:id)
+
+    @pagy, @commits = pagy_countless(scope)
+    fresh_when etag: [@commits, @commits.map(&:repository)], public: true
   end
 end

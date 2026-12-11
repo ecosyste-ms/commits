@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_17_120000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_05_014512) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pgcrypto"
@@ -29,6 +29,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_17_120000) do
     t.datetime "updated_at", null: false
     t.index ["co_author_email"], name: "index_commits_on_co_author_email", where: "(co_author_email IS NOT NULL)"
     t.index ["repository_id", "sha"], name: "index_commits_on_repository_id_and_sha_unique", unique: true
+    t.index ["sha"], name: "index_commits_on_sha"
   end
 
   create_table "committers", force: :cascade do |t|
