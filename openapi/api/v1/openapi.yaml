@@ -34,6 +34,47 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Repository"
+  /commits/search:
+    get:
+      summary: "Find the repositories that contain a commit"
+      operationId: "commitsSearch"
+      parameters:
+        - name: sha
+          in: query
+          description: "The full 40 or 64 character SHA of the commit"
+          required: true
+          schema:
+            type: string
+        - name: page
+          in: query
+          description: pagination page number
+          required: false
+          schema:
+            type: integer
+        - name: per_page
+          in: query
+          description: Number of records to return
+          required: false
+          schema:
+            type: integer
+      responses:
+        200:
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/CommitSearchResult"
+        400:
+          description: "The sha parameter is missing or is not a full commit SHA"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
   /hosts:
     get:
       summary: list hosts
@@ -359,6 +400,24 @@ components:
           type: boolean
         html_url:
           type: string
+    CommitSearchResult:
+      allOf:
+        - $ref: "#/components/schemas/Commit"
+        - type: object
+          properties:
+            repository:
+              type: object
+              properties:
+                id:
+                  type: integer
+                full_name:
+                  type: string
+                fork:
+                  type: [boolean, "null"]
+                html_url:
+                  type: string
+                repository_url:
+                  type: string
     Committer:
       type: object
       properties:

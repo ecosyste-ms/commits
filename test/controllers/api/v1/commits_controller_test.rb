@@ -148,4 +148,80 @@ class ApiV1CommitsControllerTest < ActionDispatch::IntegrationTest
     assert_response :moved_permanently
     assert_redirected_to api_v1_host_repository_commits_path(@host.name, @repository.full_name)
   end
+
+  test 'search lists every repository that contains a commit' do
+    sha = 'f2f225f297b99fbee3d9f51255d41f601fc40aff'
+    codeberg = Host.create!(name: 'Codeberg', url: 'https://codeberg.org', kind: 'forgejo')
+    mirror = codeberg.repositories.create!(full_name: 'mirrors/repos', last_synced_at: Time.now, total_commits: 100)
+    @repository.commits.create!(sha: sha, timestamp: 1.day.ago, author: 'author', message: 'fix')
+    mirror.commits.create!(sha: sha, timestamp: 1.day.ago, author: 'author', message: 'fix')
+
+    get api_v1_commits_search_path(sha: sha)
+
+    assert_response :success
+    assert_template 'commits/search', file: 'commits/search.json.jbuilder'
+    results = response.parsed_body
+    assert_equal [sha, sha], results.pluck('sha')
+    assert_equal [@repository.full_name, mirror.full_name], results.map { |commit| commit['repository']['full_name'] }
+    assert_equal "https://codeberg.org/mirrors/repos/commit/#{sha}", results.last['html_url']
+    assert_equal 'https://codeberg.org/mirrors/repos', results.last['repository']['html_url']
+    assert_equal api_v1_host_repository_url(codeberg, mirror), results.last['repository']['repository_url']
+  end
+
+  test 'search matches a SHA given in upper case' do
+    sha = 'f2f225f297b99fbee3d9f51255d41f601fc40aff'
+    @repository.commits.create!(sha: sha, timestamp: Time.now, author: 'author', message: 'fix')
+
+    get api_v1_commits_search_path(sha: sha.upcase)
+
+    assert_response :success
+    assert_equal [sha], response.parsed_body.pluck('sha')
+  end
+
+  test 'search leaves out repositories of hidden owners' do
+    sha = 'f2f225f297b99fbee3d9f51255d41f601fc40aff'
+    hidden = @host.repositories.create!(full_name: 'hidden-owner/repos', last_synced_at: Time.now, total_commits: 10)
+    Owner.create!(host: @host, login: 'Hidden-Owner', hidden: true)
+    @repository.commits.create!(sha: sha, timestamp: Time.now, author: 'author', message: 'fix')
+    hidden.commits.create!(sha: sha, timestamp: Time.now, author: 'author', message: 'fix')
+
+    get api_v1_commits_search_path(sha: sha)
+
+    assert_response :success
+    assert_equal [@repository.full_name], response.parsed_body.map { |commit| commit['repository']['full_name'] }
+  end
+
+  test 'search returns an empty list for a commit that is not stored' do
+    get api_v1_commits_search_path(sha: 'a' * 64)
+
+    assert_response :success
+    assert_equal [], response.parsed_body
+  end
+
+  test 'search rejects a missing or abbreviated SHA' do
+    [nil, 'f2f225f', 'g' * 40].each do |sha|
+      get api_v1_commits_search_path(sha: sha)
+
+      assert_response :bad_request
+      assert_equal 'sha must be a full 40 or 64 character commit SHA', response.parsed_body['error']
+    end
+  end
+
+  test 'search etag changes when a matching repository changes' do
+    sha = 'f2f225f297b99fbee3d9f51255d41f601fc40aff'
+    @repository.commits.create!(sha: sha, timestamp: Time.now, author: 'author', message: 'fix')
+
+    get api_v1_commits_search_path(sha: sha)
+    etag = response.headers['ETag']
+    assert etag.present?
+
+    get api_v1_commits_search_path(sha: sha), headers: { 'HTTP_IF_NONE_MATCH' => etag }
+    assert_response :not_modified
+
+    @repository.update!(fork: true)
+
+    get api_v1_commits_search_path(sha: sha), headers: { 'HTTP_IF_NONE_MATCH' => etag }
+    assert_response :success
+    assert_equal [true], response.parsed_body.map { |commit| commit['repository']['fork'] }
+  end
 end
