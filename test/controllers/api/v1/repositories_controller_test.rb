@@ -125,6 +125,17 @@ class ApiV1RepositoriesControllerTest < ActionDispatch::IntegrationTest
     assert_response :redirect
   end
 
+  test 'repeated lookups only load the matching host' do
+    path = api_v1_repositories_lookup_path(url: 'https://github.com/ecosyste-ms/repos')
+    get path
+    assert_response :redirect
+
+    assert_no_queries_match(/FROM "hosts"(?! WHERE)/) do
+      get path
+    end
+    assert_redirected_to api_v1_host_repository_path(@host, @repository)
+  end
+
   test 'lookup returns accepted for a repository that has not synced' do
     repository = @host.repositories.create!(full_name: 'owner/pending-repo')
     SyncRepositoryWorker.expects(:perform_async).with(repository.id).returns('job-id')

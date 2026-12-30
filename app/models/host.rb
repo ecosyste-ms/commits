@@ -23,8 +23,22 @@ class Host < ApplicationRecord
     host
   end
 
+  DOMAIN_IDS = ActiveSupport::Cache::MemoryStore.new(coder: nil)
+
+  after_commit { DOMAIN_IDS.clear if destroyed? || saved_change_to_url? }
+
   def self.find_by_domain(domain)
-    Host.all.find { |host| host.domain == domain }
+    ids = DOMAIN_IDS.fetch('hosts', expires_in: 5.minutes) do
+      pluck(:id, :url).each_with_object({}) do |(id, url), map|
+        map[Addressable::URI.parse(url).host] ||= id
+      end.freeze
+    end
+
+    id = ids[domain]
+    return unless id
+
+    host = find_by(id: id)
+    host if host&.domain == domain
   end
 
   def to_s

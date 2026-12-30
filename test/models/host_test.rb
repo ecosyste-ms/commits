@@ -1,6 +1,17 @@
 require "test_helper"
 
 class HostTest < ActiveSupport::TestCase
+  test 'domain lookups reflect host creation, URL changes and removal' do
+    assert_nil Host.find_by_domain('old.example.org')
+    host = create(:host, url: 'https://old.example.org:8443/git')
+    assert_equal host, Host.find_by_domain('old.example.org')
+    host.update!(url: 'https://new.example.org')
+    assert_nil Host.find_by_domain('old.example.org')
+    assert_equal host, Host.find_by_domain('new.example.org')
+    host.destroy!
+    assert_nil Host.find_by_domain('new.example.org')
+  end
+
   context 'associations' do
     should have_many(:repositories)
   end
