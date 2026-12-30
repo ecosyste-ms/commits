@@ -253,9 +253,14 @@ class Repository < ApplicationRecord
   end
 
   def fetch_head_sha
-    output, error, status = git_command('ls-remote', git_clone_url, default_branch)
-    return nil unless status.success?
-    output.split("\t").first
+    output, _, status = git_command('ls-remote', git_clone_url, 'HEAD')
+    raise TransientCloneError, "Failed to look up HEAD for #{full_name}" unless status.success?
+
+    output.each_line do |line|
+      sha, ref = line.split
+      return sha if ref == 'HEAD'
+    end
+    nil
   end
 
   def git_dir_args(dir)
@@ -320,11 +325,16 @@ class Repository < ApplicationRecord
     false
   end
 
-  def sync_all(force: false)
+  def sync_all(force: false, pushed: false)
     return if owner_hidden?
     if should_skip_sync?
       Rails.logger.info "Skipping sync for #{full_name} - should_skip_sync returned true"
       return
+    end
+
+    if pushed
+      head = fetch_head_sha
+      return if head.blank? || head == last_synced_commit
     end
 
     # Automatically force sync if repository was last synced before multi-line commit message fix
@@ -332,19 +342,6 @@ class Repository < ApplicationRecord
       Rails.logger.info "Forcing full sync for #{full_name} due to multi-line commit message fix"
       force = true
     end
-    
-    last_commit = fetch_head_sha
-    
-    # TEMPORARILY DISABLED - all skipping disabled to ensure repos get synced
-    # # If NOT forcing, check if we can skip
-    # if !force
-    #   # Skip if already up to date
-    #   if !past_year_committers.nil? && last_synced_commit == last_commit && commits_count > 0
-    #     Rails.logger.info "Skipping sync for #{full_name} - already up to date (#{last_synced_commit})"
-    #     update(last_synced_at: Time.now)
-    #     return
-    #   end
-    # end
     
     # If forcing, clear existing data
     if force

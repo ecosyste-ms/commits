@@ -6,6 +6,7 @@ namespace :repositories do
 
   desc 'sync repos that have never produced a commit count'
   task sync_invisible: :environment do
-      Repository.sync_invisible
+    Repository.sync_invisible
+    OpenDiggerSync.new(2.hours.ago.utc).run if ENV['OPENDIGGER_ENABLED'] == 'true'
   end
 end
