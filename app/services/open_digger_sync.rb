@@ -1,5 +1,6 @@
 class OpenDiggerSync
   QUEUE = "commits:#{Rails.env}:opendigger:pending"
+  FAILED = "commits:#{Rails.env}:opendigger:failed"
   QUEUE_LIMIT = 10_000
   HOURLY_LIMIT = 100
 
@@ -12,14 +13,20 @@ class OpenDiggerSync
   def run
     return if REDIS.exists?(@key)
 
-    candidates = matching_repositories
+    candidates = read_hour(@hour)
     return unless REDIS.set(@key, '1', nx: true, ex: 1.day.to_i)
 
     begin
+      replay = failed_hour
+      recovered = retry_hour(replay) if replay
+      candidates.merge!(recovered) if recovered
       candidates.each_slice(2_000) do |entries|
         REDIS.zadd(QUEUE, entries.map { |id, synced| [synced, id] })
       end
+      remove_stale
       REDIS.zremrangebyrank(QUEUE, QUEUE_LIMIT, -1)
+      REDIS.hdel(FAILED, replay.to_i) if recovered
+      REDIS.hdel(FAILED, @hour.to_i)
       enqueue_oldest
     rescue StandardError
       REDIS.del(@key)
@@ -27,9 +34,25 @@ class OpenDiggerSync
     end
   end
 
-  def matching_repositories
+  def failed_hour
+    failures = REDIS.hgetall(FAILED)
+    expired = failures.keys.select { |time| time.to_i < (@hour - 24.hours).to_i }
+    REDIS.hdel(FAILED, *expired) if expired.any?
+    remaining = failures.except(*expired, @hour.to_i.to_s)
+    time, = remaining.min_by { |_, attempted| attempted.to_i }
+    Time.at(time.to_i).utc if time
+  end
+
+  def retry_hour(hour)
+    read_hour(hour)
+  rescue StandardError => e
+    Rails.logger.warn "OpenDigger retry failed for #{hour}: #{e.message}"
+    nil
+  end
+
+  def read_hour(hour)
     candidates = {}
-    OpenDiggerPushes.each(@hour).each_slice(2_000) do |batch|
+    OpenDiggerPushes.each(hour).each_slice(2_000) do |batch|
       matches = @repositories.where('lower(full_name) IN (?)', batch.map(&:first).uniq)
       tracked = matches.pluck(:id, :full_name, :default_branch, :last_synced_at).to_h do |id, name, branch, synced|
         [[name.downcase, branch], [id, synced]]
@@ -40,30 +63,25 @@ class OpenDiggerSync
       end
     end
     candidates
+  rescue StandardError
+    REDIS.hset(FAILED, hour.to_i, @hour.to_i)
+    REDIS.expire(FAILED, 1.day.to_i)
+    raise
+  end
+
+  def remove_stale
+    REDIS.zrange(QUEUE, 0, -1, with_scores: true).each_slice(2_000) do |entries|
+      current = @repositories.where(id: entries.map(&:first)).pluck(:id, :last_synced_at).to_h
+      stale = entries.filter_map { |member, score| member unless current[member.to_i]&.to_f == score }
+      REDIS.zrem(QUEUE, stale) if stale.any?
+    end
   end
 
   def enqueue_oldest
-    jobs = []
-    cutoff = 24.hours.ago.to_f
-    offset = 0
-    consumed = []
-    while jobs.size < HOURLY_LIMIT
-      entries = REDIS.zrangebyscore(QUEUE, '-inf', cutoff, with_scores: true, limit: [offset, HOURLY_LIMIT])
-      break if entries.empty?
+    ids = REDIS.zrangebyscore(QUEUE, '-inf', 24.hours.ago.to_f, limit: [0, HOURLY_LIMIT])
+    return if ids.empty?
 
-      # A regular sync may have overtaken a queued push.
-      current = @repositories.where(id: entries.map(&:first)).pluck(:id, :last_synced_at).to_h
-      entries.each do |member, score|
-        id = member.to_i
-        consumed << member
-        jobs << [id, 'opendigger'] if current[id]&.to_f == score
-        break if jobs.size == HOURLY_LIMIT
-      end
-      offset += entries.size
-      break if entries.size < HOURLY_LIMIT
-    end
-
-    SyncRepositoryWorker.perform_bulk(jobs) if jobs.any?
-    REDIS.zrem(QUEUE, consumed) if consumed.any?
+    SyncRepositoryWorker.perform_bulk(ids.map { |id| [id.to_i, 'opendigger'] })
+    REDIS.zrem(QUEUE, ids)
   end
 end

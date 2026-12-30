@@ -254,7 +254,7 @@ class Repository < ApplicationRecord
 
   def fetch_head_sha
     output, _, status = git_command('ls-remote', git_clone_url, 'HEAD')
-    return nil unless status.success?
+    raise TransientCloneError, "Failed to look up HEAD for #{full_name}" unless status.success?
 
     output.each_line do |line|
       sha, ref = line.split
