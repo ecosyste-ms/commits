@@ -125,13 +125,28 @@ class ApiV1RepositoriesControllerTest < ActionDispatch::IntegrationTest
     assert_response :redirect
   end
 
-  test 'repeated lookups only load the matching host' do
+  test 'lookup skips malformed host URLs and rejects partial domain matches' do
+    create(:host, url: 'https://broken.example.org:bad')
+    create(:host, url: 'https://broken.example.org.invalid')
+
+    get api_v1_repositories_lookup_path(url: 'https://broken.example.org/owner/repo')
+    assert_response :not_found
+
+    get api_v1_repositories_lookup_path(url: 'https://github.com/ecosyste-ms/repos')
+    assert_redirected_to api_v1_host_repository_path(@host, @repository)
+  end
+
+  test 'lookup sees a domain change made outside the current process' do
     path = api_v1_repositories_lookup_path(url: 'https://github.com/ecosyste-ms/repos')
     get path
     assert_response :redirect
 
+    @host.update_column(:url, 'https://new.example.org:8443/git')
+    get path
+    assert_response :not_found
+
     assert_no_queries_match(/FROM "hosts"(?! WHERE)/) do
-      get path
+      get api_v1_repositories_lookup_path(url: 'https://new.example.org/ecosyste-ms/repos')
     end
     assert_redirected_to api_v1_host_repository_path(@host, @repository)
   end
