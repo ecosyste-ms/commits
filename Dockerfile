@@ -8,6 +8,7 @@ WORKDIR $APP_ROOT
 # Install build dependencies
 RUN apk add --no-cache \
     build-base \
+    linux-headers \
     git \
     nodejs \
     postgresql-dev \
