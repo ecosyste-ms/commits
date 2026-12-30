@@ -24,7 +24,13 @@ class Host < ApplicationRecord
   end
 
   def self.find_by_domain(domain)
-    Host.all.find { |host| host.domain == domain }
+    return if domain.blank?
+
+    where('strpos(url, ?) > 0', domain).find do |host|
+      host.domain == domain
+    rescue Addressable::URI::InvalidURIError
+      false
+    end
   end
 
   def to_s
