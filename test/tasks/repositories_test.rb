@@ -65,7 +65,7 @@ class RepositoriesTaskTest < ActiveSupport::TestCase
   end
 
   test 'oldest syncs go first and overflow carries forward without another push' do
-    repositories = 102.times.map { |n| tracked("org/project#{n}", last_synced_at: @hour - (25 + n).hours) }
+    repositories = 502.times.map { |n| tracked("org/project#{n}", last_synced_at: @hour - (25 + n).hours) }
     events = repositories.each_with_index.map { |repo, n| push(repo.full_name, @hour - n.seconds) }
     events << push(repositories.last.full_name)
     request = stub_request(:get, @url).to_return(body: Zlib.gzip(events.join("\n")))
@@ -73,7 +73,7 @@ class RepositoriesTaskTest < ActiveSupport::TestCase
     travel_to(@hour + 2.hours) { 2.times { @task.execute } }
     assert_requested request, times: 1
     ids = SyncRepositoryWorker.jobs.map { |job| job['args'].first }
-    assert_equal repositories.reverse.first(100).map(&:id), ids
+    assert_equal repositories.reverse.first(500).map(&:id), ids
 
     repositories.last.update!(last_synced_at: @hour + 30.minutes)
     SyncRepositoryWorker.clear
@@ -114,15 +114,15 @@ class RepositoriesTaskTest < ActiveSupport::TestCase
     end
   end
 
-  test 'the next scheduled hour replays a failed archive within the same 100 job budget' do
+  test 'the next scheduled hour replays a failed archive within the same hourly limit' do
     missed = tracked('org/missed', last_synced_at: @hour - 5.days)
     request = stub_request(:get, @url).to_return({ status: 503 }, { body: Zlib.gzip(push(missed.full_name)) })
     ENV['OPENDIGGER_ENABLED'] = 'true'
     travel_to(@hour + 2.hours) { assert_raises(Net::HTTPFatalError) { @task.execute } }
-    events = 100.times.map { |n| push(tracked("org/repo#{n}").full_name, @hour + 1.hour) }
+    events = 500.times.map { |n| push(tracked("org/repo#{n}").full_name, @hour + 1.hour) }
     run_hour(1, *events)
     assert_requested request, times: 2
-    assert_equal 100, SyncRepositoryWorker.jobs.size
+    assert_equal 500, SyncRepositoryWorker.jobs.size
     assert_equal [missed.id, 'opendigger'], SyncRepositoryWorker.jobs.first['args']
     assert_equal 1, REDIS.zcard(OpenDiggerSync::QUEUE)
     assert_empty REDIS.hgetall(OpenDiggerSync::FAILED)
