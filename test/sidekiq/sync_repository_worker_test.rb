@@ -28,6 +28,34 @@ class SyncRepositoryWorkerTest < ActiveSupport::TestCase
     assert_equal repo.last_synced_at, Repository.find(repo.id).last_synced_at
   end
 
+  test 'a matching Repos denial excludes the host from subsequent syncs' do
+    repo = create(:repository, :with_commits)
+    sibling = create(:repository, host: repo.host)
+    lookup = stub_request(:get, repo.repos_api_url).to_return(
+      body: { host: { name: repo.host.name.upcase, can_crawl_api: false } }.to_json,
+      headers: { 'Content-Type' => 'application/json' }
+    )
+    Repository.any_instance.expects(:git_command).never
+
+    SyncRepositoryWorker.new.perform(repo.id)
+    assert_equal false, repo.host.reload.can_crawl_api
+    SyncRepositoryWorker.new.perform(sibling.id)
+    assert_requested lookup, times: 1
+    assert_equal repo.last_synced_at, repo.reload.last_synced_at
+  end
+
+  test 'a denial for another host cannot disable the local host' do
+    repo = create(:repository, :with_commits)
+    stub_request(:get, repo.repos_api_url).to_return(
+      body: { host: { name: 'other', can_crawl_api: false } }.to_json,
+      headers: { 'Content-Type' => 'application/json' }
+    )
+    Repository.any_instance.expects(:git_command).never
+
+    SyncRepositoryWorker.new.perform(repo.id)
+    assert repo.host.reload.can_crawl_api
+  end
+
   test 'push jobs skip unchanged HEADs and let Sidekiq retry failed lookups without cloning' do
     repository = create(:repository, :with_commits, last_synced_commit: 'a' * 40)
     Repository.stubs(:find_by_id).with(repository.id).returns(repository)

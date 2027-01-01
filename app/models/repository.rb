@@ -195,7 +195,11 @@ class Repository < ApplicationRecord
     return if response.status != 200
     json = response.body
     return unless json.is_a?(Hash)
-    return :crawl_disabled if json.dig('host', 'can_crawl_api') == false
+    remote_host = json['host']
+    if remote_host.is_a?(Hash) && remote_host['can_crawl_api'] == false
+      host.update!(can_crawl_api: false) if host.name.casecmp?(remote_host['name'].to_s)
+      return :crawl_disabled
+    end
 
     self.status = json['status']
     self.default_branch = json['default_branch']
