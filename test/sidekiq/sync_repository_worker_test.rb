@@ -1,6 +1,33 @@
 require 'test_helper'
 
 class SyncRepositoryWorkerTest < ActiveSupport::TestCase
+  test 'disabled hosts skip new syncs and jobs queued before the policy changed' do
+    repo = create(:repository, :with_commits)
+    repo.host.update!(can_crawl_api: false)
+    Repository.any_instance.expects(:git_command).never
+
+    assert_no_difference 'SyncRepositoryWorker.jobs.size' do
+      repo.sync_async
+      SyncRepositoryWorker.new.perform(repo.id)
+      SyncRepositoryWorker.new.perform(repo.id, 'opendigger')
+    end
+    assert_not_requested :get, /.*/
+    assert_equal repo.last_synced_at, Repository.find(repo.id).last_synced_at
+  end
+
+  test 'a denial returned by Repos stops an OpenDigger job before ls-remote' do
+    repo = create(:repository, :with_commits)
+    lookup = stub_request(:get, repo.repos_api_url).to_return(
+      body: { host: { can_crawl_api: false } }.to_json, headers: { 'Content-Type' => 'application/json' }
+    )
+    Repository.any_instance.expects(:git_command).never
+
+    SyncRepositoryWorker.new.perform(repo.id, 'opendigger')
+
+    assert_requested lookup
+    assert_equal repo.last_synced_at, Repository.find(repo.id).last_synced_at
+  end
+
   test 'push jobs skip unchanged HEADs and let Sidekiq retry failed lookups without cloning' do
     repository = create(:repository, :with_commits, last_synced_commit: 'a' * 40)
     Repository.stubs(:find_by_id).with(repository.id).returns(repository)

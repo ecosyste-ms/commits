@@ -34,6 +34,7 @@ class Repository < ApplicationRecord
   validates :full_name, format: { with: VALID_FULL_NAME }, on: :create
 
   scope :active, -> { where(status: nil) }
+  scope :crawlable, -> { where.not(host_id: Host.where(can_crawl_api: false).select(:id)) }
   scope :visible, -> { active.where.not(last_synced_at: nil).where.not(total_commits: nil) }
   scope :owner_visible, -> {
     where('NOT EXISTS (SELECT 1 FROM owners WHERE owners.host_id = repositories.host_id AND lower(owners.login) = repositories.owner AND owners.hidden = TRUE)')
@@ -66,11 +67,11 @@ class Repository < ApplicationRecord
   before_save :set_owner
 
   def self.sync_least_recently_synced
-    Repository.visible.order('last_synced_at ASC').limit(100).each(&:sync_async)
+    Repository.visible.crawlable.preload(:host).order('last_synced_at ASC').limit(100).each(&:sync_async)
   end
 
   def self.sync_invisible
-    Repository.active.where(total_commits: nil).order('last_synced_at ASC NULLS FIRST').limit(100).each(&:sync_async)
+    Repository.active.crawlable.preload(:host).where(total_commits: nil).order('last_synced_at ASC NULLS FIRST').limit(100).each(&:sync_async)
   end
 
   def self.find_or_create_from_host(host, full_name)
@@ -169,6 +170,8 @@ class Repository < ApplicationRecord
   end
 
   def sync_async(remote_ip = '0.0.0.0')
+    return if host.can_crawl_api == false
+
     SyncRepositoryWorker.perform_async(id)
   end
 
@@ -192,6 +195,7 @@ class Repository < ApplicationRecord
     return if response.status != 200
     json = response.body
     return unless json.is_a?(Hash)
+    return :crawl_disabled if json.dig('host', 'can_crawl_api') == false
 
     self.status = json['status']
     self.default_branch = json['default_branch']
@@ -316,7 +320,7 @@ class Repository < ApplicationRecord
       update_columns(status: 'invalid', last_synced_at: Time.now)
       return true
     end
-    sync_details
+    return true if sync_details == :crawl_disabled
     if status == 'not_found'
       # Update last_synced_at even for not_found repos to avoid repeated attempts
       update_column(:last_synced_at, Time.now)
@@ -326,6 +330,7 @@ class Repository < ApplicationRecord
   end
 
   def sync_all(force: false, pushed: false)
+    return if host.can_crawl_api == false
     return if owner_hidden?
     if should_skip_sync?
       Rails.logger.info "Skipping sync for #{full_name} - should_skip_sync returned true"
