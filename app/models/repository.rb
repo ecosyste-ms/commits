@@ -28,7 +28,7 @@ class Repository < ApplicationRecord
   has_many :committer_list, through: :contributions, source: :committer
   # has_many :committers, through: :contributions
 
-  VALID_FULL_NAME = %r{\A[^\s,%:]+(/[^\s,%:]+)+\z}
+  VALID_FULL_NAME = %r{\A[^\s,%:/]+(?:/[^\s,%:/]+)+\z}
 
   validates :full_name, presence: true
   validates :full_name, format: { with: VALID_FULL_NAME }, on: :create
