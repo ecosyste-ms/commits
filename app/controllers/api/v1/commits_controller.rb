@@ -3,7 +3,8 @@ class Api::V1::CommitsController < Api::V1::ApplicationController
 
   def index
     repository_parts = params[:repository_id].split('/', -1)
-    raise ActiveRecord::RecordNotFound if repository_parts.size < 2 || repository_parts.any?(&:blank?)
+    raise ActiveRecord::RecordNotFound unless Repository::VALID_FULL_NAME.match?(params[:repository_id])
+    raise ActiveRecord::RecordNotFound if repository_parts.any?(&:blank?)
 
     return if reject_disabled_crawl(params[:repository_id])
 

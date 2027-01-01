@@ -9,13 +9,16 @@ class Api::V1::ApplicationController < ApplicationController
   def reject_disabled_crawl(full_name, ping: false)
     return false unless @host.can_crawl_api == false
 
+    parts = full_name.split('/', -1)
+    raise ActiveRecord::RecordNotFound if parts.any?(&:blank?)
+
     unless ping
       @repository = @host.repositories.find_by('lower(full_name) = ?', full_name.downcase)
       return false if @repository && !@repository.sync_pending?
     end
 
     raise ActiveRecord::RecordNotFound unless Repository::VALID_FULL_NAME.match?(full_name)
-    raise ActiveRecord::RecordNotFound if @host.owner_hidden?(full_name.split('/').first)
+    raise ActiveRecord::RecordNotFound if @host.owner_hidden?(parts.first)
 
     response.cache_control.replace(no_store: true)
     render json: { error: 'Crawling disabled for this host' }, status: :forbidden

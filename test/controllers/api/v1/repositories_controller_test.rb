@@ -6,17 +6,21 @@ class ApiV1RepositoriesControllerTest < ActionDispatch::IntegrationTest
     @repository = @host.repositories.create(full_name: 'ecosyste-ms/repos', last_synced_at: Time.now, total_commits: 100, total_committers: 10)
   end
 
+  def repository_paths(name)
+    [
+      api_v1_repositories_lookup_path(url: "https://github.com/#{name}"),
+      api_v1_host_repository_path(@host, name),
+      api_v1_host_repository_commits_path(@host, name),
+      ping_api_v1_host_repository_path(@host, name)
+    ]
+  end
+
   test 'disabled hosts reject missing and pending syncs without creating work' do
     @host.update!(can_crawl_api: false)
     @host.repositories.create!(full_name: 'owner/pending')
     assert_no_difference ['Repository.count', 'SyncRepositoryWorker.jobs.size'] do
-      %w[owner/missing Owner/Pending].each do |name|
-        [
-          api_v1_repositories_lookup_path(url: "https://github.com/#{name}"),
-          api_v1_host_repository_path(@host, name),
-          api_v1_host_repository_commits_path(@host, name),
-          ping_api_v1_host_repository_path(@host, name)
-        ].each do |path|
+      %w[owner/missing Owner/Pending group/subgroup/project].each do |name|
+        repository_paths(name).each do |path|
           get path
           assert_response :forbidden
           assert_equal({ 'error' => 'Crawling disabled for this host' }, response.parsed_body)
@@ -45,11 +49,14 @@ class ApiV1RepositoriesControllerTest < ActionDispatch::IntegrationTest
   test 'disabled hosts still hide owners and reject malformed names' do
     @host.update!(can_crawl_api: false)
     create(:hidden_owner, host: @host, login: 'Hidden')
-    %w[hidden/repo bareowner].each do |name|
-      get api_v1_repositories_lookup_path(url: "https://github.com/#{name}")
-      assert_response :not_found
-      get ping_api_v1_host_repository_path(@host, name)
-      assert_response :not_found
+    @host.repositories.create!(full_name: 'hidden/pending')
+    assert_no_difference ['Repository.count', 'SyncRepositoryWorker.jobs.size'] do
+      %w[hidden/repo Hidden/Pending bareowner owner//repo].each do |name|
+        repository_paths(name).each do |path|
+          get path
+          assert_response :not_found, path
+        end
+      end
     end
   end
 
