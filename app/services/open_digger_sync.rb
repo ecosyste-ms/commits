@@ -7,10 +7,12 @@ class OpenDiggerSync
   def initialize(hour)
     @hour = hour.utc.beginning_of_hour
     @key = "commits:#{Rails.env}:opendigger:#{@hour.to_i}"
-    @repositories = Host.find_by_name!('GitHub').repositories.visible.owner_visible
+    @host = Host.find_by_name!('GitHub')
+    @repositories = @host.repositories.visible.owner_visible
   end
 
   def run
+    return if @host.can_crawl_api == false
     return if REDIS.exists?(@key)
 
     candidates = read_hour(@hour)

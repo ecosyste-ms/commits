@@ -24,6 +24,20 @@ class RepositoriesTaskTest < ActiveSupport::TestCase
     ENV['OPENDIGGER_ENABLED'] = @previous
   end
 
+  test 'disabled GitHub leaves pending OpenDigger work and the hour untouched' do
+    @host.update!(can_crawl_api: false)
+    pending = tracked('org/pending')
+    REDIS.zadd(OpenDiggerSync::QUEUE, pending.last_synced_at.to_f, pending.id)
+    ENV['OPENDIGGER_ENABLED'] = 'true'
+
+    travel_to(@hour + 2.hours) { @task.execute }
+
+    assert_not_requested :get, @url
+    assert_empty SyncRepositoryWorker.jobs
+    assert_equal pending.last_synced_at.to_f, REDIS.zscore(OpenDiggerSync::QUEUE, pending.id)
+    refute REDIS.exists?("commits:test:opendigger:#{@hour.to_i}")
+  end
+
   test 'the hourly task preserves the regular sweep and filters pushes to tracked default branches' do
     pending = create(:repository, :not_synced, host: @host)
     active = tracked('Org/active')

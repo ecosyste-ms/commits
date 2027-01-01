@@ -53,6 +53,30 @@ class RepositoryTest < ActiveSupport::TestCase
     end
   end
 
+  test 'disabled hosts cannot fill either scheduler before the limit is applied' do
+    disabled = create(:host, can_crawl_api: false)
+    create_list(:repository, 100, host: disabled, total_commits: 1, last_synced_at: 3.days.ago)
+    create_list(:repository, 100, :not_synced, host: disabled)
+    enabled = create(:host)
+    visible = create(:repository, host: enabled, total_commits: 1, last_synced_at: 1.day.ago)
+    invisible = create(:repository, host: enabled, total_commits: nil, last_synced_at: 1.day.ago)
+
+    SyncRepositoryWorker.clear
+    Repository.sync_least_recently_synced
+    assert_equal [[visible.id]], SyncRepositoryWorker.jobs.pluck('args')
+
+    SyncRepositoryWorker.clear
+    Repository.sync_invisible
+    assert_includes SyncRepositoryWorker.jobs.pluck('args'), [invisible.id]
+  end
+
+  test 'a host with an unknown crawl policy can still enqueue a sync' do
+    @host.update!(can_crawl_api: nil)
+    SyncRepositoryWorker.clear
+    Repository.sync_invisible
+    assert_includes SyncRepositoryWorker.jobs.pluck('args'), [@repository.id]
+  end
+
   def setup
     @host = Host.create!(name: "github.com", url: "https://github.com", kind: "github")
     @repository = Repository.create!(
