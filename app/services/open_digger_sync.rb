@@ -2,7 +2,7 @@ class OpenDiggerSync
   QUEUE = "commits:#{Rails.env}:opendigger:pending"
   FAILED = "commits:#{Rails.env}:opendigger:failed"
   QUEUE_LIMIT = 10_000
-  HOURLY_LIMIT = 100
+  HOURLY_LIMIT = 500
 
   def initialize(hour)
     @hour = hour.utc.beginning_of_hour
