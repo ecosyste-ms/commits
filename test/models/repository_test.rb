@@ -451,6 +451,16 @@ class RepositoryTest < ActiveSupport::TestCase
     end
   end
 
+  test "repository paths require a name between each pair of separators" do
+    assert_no_difference 'Repository.count' do
+      %w[/owner/repo owner//repo owner/repo/ group/subgroup//repo].each do |path|
+        assert_nil Repository.find_or_create_from_host(@host, path), path
+      end
+    end
+    nested = Repository.find_or_create_from_host(@host, 'group/subgroup/repo')
+    assert_equal 'group/subgroup/repo', nested.full_name
+  end
+
   test "find_or_create_from_host is case insensitive" do
     existing_repo = @host.repositories.create!(full_name: "CaseSensitive/Repo")
     

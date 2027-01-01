@@ -48,7 +48,8 @@ class Api::V1::RepositoriesController < Api::V1::ApplicationController
     @host = Host.find_by_domain(host)
     raise ActiveRecord::RecordNotFound unless @host
 
-    @repository = @host.repositories.find_by('lower(full_name) = ?', path.downcase)
+    return if reject_disabled_crawl(path)
+    @repository ||= @host.repositories.find_by('lower(full_name) = ?', path.downcase)
 
     if @repository
       raise ActiveRecord::RecordNotFound if @repository.owner_hidden?
@@ -68,7 +69,8 @@ class Api::V1::RepositoriesController < Api::V1::ApplicationController
   end
 
   def show
-    @repository = @host.repositories.find_by!('lower(full_name) = ?', params[:id].downcase)
+    return if reject_disabled_crawl(params[:id])
+    @repository ||= @host.repositories.find_by!('lower(full_name) = ?', params[:id].downcase)
     raise ActiveRecord::RecordNotFound if @repository.owner_hidden?
     return render_pending_repository(@repository) if @repository.sync_pending?
 
@@ -90,6 +92,7 @@ class Api::V1::RepositoriesController < Api::V1::ApplicationController
   end
 
   def ping
+    return if reject_disabled_crawl(params[:id], ping: true)
     raise ActiveRecord::RecordNotFound if @host.owner_hidden?(params[:id].split('/').first)
 
     @repository = Repository.find_or_create_from_host(@host, params[:id])

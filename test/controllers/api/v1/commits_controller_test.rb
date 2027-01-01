@@ -70,6 +70,32 @@ class ApiV1CommitsControllerTest < ActionDispatch::IntegrationTest
     assert_equal [@commit.sha, older_commit.sha], response.parsed_body.pluck('sha')
   end
 
+  test 'disabled hosts do not expose commits for legacy invalid names' do
+    @host.update!(can_crawl_api: false)
+    @repository.update_columns(full_name: 'owner/bad:name', status: 'invalid')
+    get api_v1_host_repository_commits_path(@host, @repository)
+    assert_response :not_found
+  end
+
+  test 'disabled hosts preserve terminal responses for valid repository names' do
+    @host.update!(can_crawl_api: false)
+    repository = @host.repositories.create!(full_name: 'owner/gone', status: 'not_found')
+    assert_no_difference 'SyncRepositoryWorker.jobs.size' do
+      get api_v1_host_repository_commits_path(@host, repository)
+      assert_response :ok
+      assert_empty response.parsed_body
+    end
+  end
+
+  test 'an unknown crawl policy still allows a pending sync' do
+    @host.update!(can_crawl_api: nil)
+    repository = @host.repositories.create!(full_name: 'owner/pending')
+    SyncRepositoryWorker.expects(:perform_async).with(repository.id)
+    get api_v1_host_repository_commits_path(@host, repository)
+    assert_response :accepted
+    assert_equal '60', response.headers['Retry-After']
+  end
+
   test 'return accepted and start syncing for an unknown repository' do
     SyncRepositoryWorker.expects(:perform_async).with(kind_of(Integer)).returns('job-id')
 
