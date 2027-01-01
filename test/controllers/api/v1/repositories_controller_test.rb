@@ -6,6 +6,53 @@ class ApiV1RepositoriesControllerTest < ActionDispatch::IntegrationTest
     @repository = @host.repositories.create(full_name: 'ecosyste-ms/repos', last_synced_at: Time.now, total_commits: 100, total_committers: 10)
   end
 
+  test 'disabled hosts reject missing and pending syncs without creating work' do
+    @host.update!(can_crawl_api: false)
+    @host.repositories.create!(full_name: 'owner/pending')
+    assert_no_difference ['Repository.count', 'SyncRepositoryWorker.jobs.size'] do
+      %w[owner/missing Owner/Pending].each do |name|
+        [
+          api_v1_repositories_lookup_path(url: "https://github.com/#{name}"),
+          api_v1_host_repository_path(@host, name),
+          api_v1_host_repository_commits_path(@host, name),
+          ping_api_v1_host_repository_path(@host, name)
+        ].each do |path|
+          get path
+          assert_response :forbidden
+          assert_equal({ 'error' => 'Crawling disabled for this host' }, response.parsed_body)
+          assert_nil response.headers['Retry-After']
+          assert_includes response.headers['Cache-Control'], 'no-store'
+        end
+      end
+    end
+  end
+
+  test 'disabled hosts still serve synced data and redirect lookups but reject pings' do
+    @host.update!(can_crawl_api: false)
+    @repository.update!(last_synced_at: 2.days.ago)
+    assert_no_difference 'SyncRepositoryWorker.jobs.size' do
+      get api_v1_repositories_lookup_path(url: 'https://github.com/ECOSYSTE-MS/repos')
+      assert_redirected_to api_v1_host_repository_path(@host, @repository)
+      follow_redirect!
+      assert_response :ok
+      get api_v1_host_repository_commits_path(@host, @repository)
+      assert_response :ok
+      get ping_api_v1_host_repository_path(@host, @repository)
+      assert_response :forbidden
+    end
+  end
+
+  test 'disabled hosts still hide owners and reject malformed names' do
+    @host.update!(can_crawl_api: false)
+    create(:hidden_owner, host: @host, login: 'Hidden')
+    %w[hidden/repo bareowner].each do |name|
+      get api_v1_repositories_lookup_path(url: "https://github.com/#{name}")
+      assert_response :not_found
+      get ping_api_v1_host_repository_path(@host, name)
+      assert_response :not_found
+    end
+  end
+
   test 'list repositories for a host' do
     get api_v1_host_repositories_path(host_id: @host.name)
     assert_response :success

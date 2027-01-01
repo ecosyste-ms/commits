@@ -28,6 +28,8 @@ paths:
           schema:
             type: string
       responses:
+        403:
+          $ref: "#/components/responses/CrawlingDisabled"
         200:
           description: OK
           content:
@@ -166,12 +168,42 @@ paths:
           required: true
           description: name of repository
       responses:
+        403:
+          $ref: "#/components/responses/CrawlingDisabled"
         200:
           description: OK
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/Repository"
+  /hosts/{hostName}/repositories/{repoName}/ping:
+    get:
+      summary: Request a repository sync
+      operationId: pingHostRepository
+      parameters:
+        - in: path
+          name: hostName
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: repoName
+          required: true
+          schema:
+            type: string
+      responses:
+        200:
+          description: Ping received
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: pong
+        403:
+          $ref: "#/components/responses/CrawlingDisabled"
   /hosts/{hostName}/repositories/{repoName}/commits:
     get:
       summary: get a list of commits from a repository
@@ -228,6 +260,8 @@ paths:
           schema:
             type: string
       responses:
+        403:
+          $ref: "#/components/responses/CrawlingDisabled"
         200:
           description: OK
           content:
@@ -261,6 +295,18 @@ paths:
               schema:
                 $ref: "#/components/schemas/Committer"
 components:
+  responses:
+    CrawlingDisabled:
+      description: Crawling is disabled for this host. Synced data remains readable. Missing or pending repositories and sync requests receive this response without a Retry-After header.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: string
+                example: Crawling disabled for this host
   schemas:
     Host:
       type: object
