@@ -55,12 +55,6 @@ class Repository < ApplicationRecord
     listed = "EXISTS (SELECT 1 FROM json_array_elements(%s::json) AS j WHERE lower(j->>'email') IN (:emails))"
     where("#{listed % 'committers'} OR #{listed % 'past_year_committers'}", emails: emails.map(&:downcase))
   }
-  scope :committer_email, ->(email) {
-    where("EXISTS (
-      SELECT 1 FROM json_array_elements(committers::json) AS j
-      WHERE j->>'email' = ?
-    )", email)
-  }
 
   scope :committer_login_or_email, ->(login,email) {
     where("EXISTS (
