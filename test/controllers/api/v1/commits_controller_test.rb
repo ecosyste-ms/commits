@@ -17,6 +17,64 @@ class ApiV1CommitsControllerTest < ActionDispatch::IntegrationTest
     assert_equal actual_response.length, 1
   end
 
+  test 'masks a hidden committer whose stored commits were never scrubbed' do
+    @commit.update_columns(author: 'Hide <hide@example.com>', committer: 'Keep <keep@example.com>')
+    path = api_v1_host_repository_commits_path(host_id: @host.name, repository_id: @repository.full_name)
+
+    get path
+    assert_equal 'Hide <hide@example.com>', response.parsed_body.first['author']
+    etag = response.headers['ETag']
+
+    @host.committers.create!(emails: ['hide@example.com'], hidden: true)
+    get path, headers: { 'If-None-Match' => etag }
+
+    assert_response :success
+    assert_equal 'redacted <redacted>', response.parsed_body.first['author']
+    assert_equal 'Keep <keep@example.com>', response.parsed_body.first['committer']
+    assert_equal 'Hide <hide@example.com>', @commit.reload.author
+  end
+
+  test 'masks and scrubs a hidden address recorded with different capitalisation' do
+    @commit.update_columns(author: 'Hide <hide@EXAMPLE.com>', committer: 'Hide <Hide@example.com>')
+    @host.committers.create!(emails: ['hide@example.com'], hidden: true)
+
+    get api_v1_host_repository_commits_path(host_id: @host.name, repository_id: @repository.full_name)
+    assert_equal ['redacted <redacted>'] * 2, response.parsed_body.first.values_at('author', 'committer')
+
+    assert_equal 1, @host.scrub_hidden_commits
+    assert_equal ['redacted <redacted>'] * 2, @commit.reload.values_at(:author, :committer)
+  end
+
+  test 'a date-only revalidation sees a committer hidden in the same second as the last update' do
+    now = Time.current.change(usec: 0)
+    @commit.update_columns(author: 'Hide <hide@example.com>', updated_at: now)
+    path = api_v1_host_repository_commits_path(host_id: @host.name, repository_id: @repository.full_name)
+
+    get path
+    last_modified = response.headers['Last-Modified']
+    assert_not_nil last_modified
+
+    get path, headers: { 'If-Modified-Since' => last_modified }
+    assert_response :not_modified
+
+    @host.committers.create!(emails: ['hide@example.com'], hidden: true, updated_at: now)
+    get path, headers: { 'If-Modified-Since' => last_modified }
+
+    assert_response :success
+    assert_equal 'redacted <redacted>', response.parsed_body.first['author']
+    assert_nil response.headers['Last-Modified']
+  end
+
+  test 'sorts by the identity shown, not the one a mask hides' do
+    @commit.update_columns(author: 'Alice <hide@example.com>')
+    @repository.commits.create!(sha: 'bob', timestamp: Time.now, author: 'Bob <bob@example.com>', message: 'message')
+    @host.committers.create!(emails: ['hide@example.com'], hidden: true)
+
+    get api_v1_host_repository_commits_path(host_id: @host.name, repository_id: @repository.full_name, sort: 'author', order: 'asc')
+
+    assert_equal ['Bob <bob@example.com>', 'redacted <redacted>'], response.parsed_body.pluck('author')
+  end
+
   test 'sort commits by an allowed field and direction' do
     older_commit = @repository.commits.create!(
       sha: 'older',

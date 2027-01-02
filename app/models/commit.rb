@@ -19,6 +19,33 @@ class Commit < ApplicationRecord
   
   before_save :extract_co_author_email
 
+  REDACTED_IDENTITY = 'redacted <redacted>'
+
+  # Blanks the author and committer fields, each on its own, wherever they carry one of the emails.
+  def self.redact_identities(emails)
+    emails = emails.to_a.compact
+    return 0 if emails.empty?
+
+    author = identity_match_sql('author', emails)
+    committer = identity_match_sql('committer', emails)
+    where("#{author} OR #{committer}").update_all(
+      "author = #{masked_identity_sql('author', emails)}, " \
+      "committer = #{masked_identity_sql('committer', emails)}, " \
+      "updated_at = #{connection.quote(Time.current.utc.to_fs(:db))}"
+    )
+  end
+
+  def self.identity_match_sql(field, emails)
+    list = emails.map { |email| connection.quote(email.downcase) }.join(', ')
+    "lower(substring(#{connection.quote_column_name(field)} from '<([^>]+)>')) IN (#{list})"
+  end
+
+  # The field as it is shown once any of the emails is hidden.
+  def self.masked_identity_sql(field, emails)
+    column = connection.quote_column_name(field)
+    "CASE WHEN #{identity_match_sql(field, emails)} THEN #{connection.quote(REDACTED_IDENTITY)} ELSE #{column} END"
+  end
+
   def labelled_stats
     {
       files_changed: files_changed,

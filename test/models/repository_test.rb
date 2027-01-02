@@ -102,328 +102,6 @@ class RepositoryTest < ActiveSupport::TestCase
     refute_predicate @repository, :sync_pending?
   end
 
-  # Timeout tests
-  test "sync_commits handles timeout properly" do
-    @repository.stubs(:fetch_commits).raises(Timeout::Error)
-    Rails.logger.expects(:error).with("Sync commits timeout for test/repo after 5 minutes")
-    
-    assert_raises(Repository::TimeoutError) do
-      @repository.sync_commits(incremental: false)
-    end
-  end
-
-  test "sync_commits completes successfully within timeout" do
-    test_commits = [
-      {
-        repository_id: @repository.id,
-        sha: "abc123",
-        message: "Test commit",
-        timestamp: Time.now.iso8601,
-        merge: false,
-        author: "Test Author <test@example.com>",
-        committer: "Test Committer <test@example.com>",
-        stats: [1, 1, 2]
-      }
-    ]
-    
-    @repository.stubs(:fetch_commits).returns(test_commits)
-    
-    assert_nothing_raised do
-      @repository.sync_commits(incremental: false)
-    end
-  end
-
-  test "sync_commits logs error message on timeout" do
-    @repository.stubs(:fetch_commits).raises(Timeout::Error)
-    Rails.logger.expects(:error).with("Sync commits timeout for test/repo after 5 minutes")
-    
-    assert_raises(Repository::TimeoutError) do
-      @repository.sync_commits(incremental: false)
-    end
-  end
-
-  test "sync_commits handles UTF-8 encoding issues" do
-    # Create commits with null bytes (which our code should clean)
-    test_commits = [
-      {
-        repository_id: @repository.id,
-        sha: "abc123",
-        message: "Test commit with null \u0000 chars",
-        timestamp: Time.now.iso8601,
-        merge: false,
-        author: "Test Author\u0000 <test@example.com>",
-        committer: "Test Committer <test@example.com>",
-        stats: [1, 1, 2]
-      },
-      {
-        repository_id: @repository.id,
-        sha: "def456",
-        message: "Normal commit",
-        timestamp: Time.now.iso8601,
-        merge: false,
-        author: "Normal Author <normal@example.com>",
-        committer: "Normal Committer <normal@example.com>",
-        stats: [2, 3, 1]
-      }
-    ]
-    
-    @repository.stubs(:fetch_commits).returns(test_commits)
-    
-    # Should not raise encoding errors
-    assert_nothing_raised do
-      @repository.sync_commits(incremental: false)
-    end
-    
-    # Verify commits were inserted
-    assert_equal "abc123", @repository.reload.last_synced_commit
-  end
-
-  test "sync_commits handles general errors with proper logging" do
-    error_message = "Some database error"
-    @repository.stubs(:fetch_commits).raises(StandardError.new(error_message))
-    Rails.logger.expects(:error).with("Error syncing commits for test/repo: #{error_message}")
-    
-    assert_raises(Repository::SyncError) do
-      @repository.sync_commits(incremental: false)
-    end
-  end
-
-  test "sync_commits updates last_synced_commit after successful sync" do
-    test_commits = [
-      {
-        repository_id: @repository.id,
-        sha: "latest123",
-        message: "Latest commit",
-        timestamp: Time.now.iso8601,
-        merge: false,
-        author: "Test Author <test@example.com>",
-        committer: "Test Committer <test@example.com>",
-        stats: [1, 1, 1]
-      },
-      {
-        repository_id: @repository.id,
-        sha: "older456",
-        message: "Older commit",
-        timestamp: 1.day.ago.iso8601,
-        merge: false,
-        author: "Test Author <test@example.com>",
-        committer: "Test Committer <test@example.com>",
-        stats: [2, 2, 2]
-      }
-    ]
-    
-    @repository.stubs(:fetch_commits).returns(test_commits)
-    
-    @repository.sync_commits(incremental: false)
-    
-    assert_equal "latest123", @repository.reload.last_synced_commit
-  end
-
-  test "sync_commits handles empty commit list" do
-    @repository.stubs(:fetch_commits).returns([])
-    
-    assert_nothing_raised do
-      @repository.sync_commits(incremental: false)
-    end
-    
-    # Should not update last_synced_commit when no commits
-    assert_nil @repository.reload.last_synced_commit
-  end
-
-  test "sync_commits batches large commit lists" do
-    # Create 2500 test commits to test batching (batch size is 1000)
-    test_commits = (1..2500).map do |i|
-      {
-        repository_id: @repository.id,
-        sha: "sha#{i}",
-        message: "Commit #{i}",
-        timestamp: Time.now.iso8601,
-        merge: false,
-        author: "Author #{i} <author#{i}@example.com>",
-        committer: "Committer #{i} <committer#{i}@example.com>",
-        stats: [i, i, i]
-      }
-    end
-    
-    @repository.stubs(:fetch_commits).returns(test_commits)
-    
-    # Expect upsert_all to be called 3 times (2500/1000 = 2.5, so 3 batches)
-    Commit.expects(:upsert_all).times(3)
-    
-    @repository.sync_commits(incremental: false)
-  end
-  
-  test "sync_commits_incremental returns nil when dates are nil" do
-    Dir.stubs(:mktmpdir).yields('/tmp/test')
-    @repository.stubs(:clone_repository)
-    @repository.stubs(:get_oldest_commit_date).returns(nil)
-    @repository.stubs(:get_newest_commit_date).returns(nil)
-    
-    result = @repository.sync_commits_incremental
-    assert_nil result
-  end
-  
-  test "sync_commits_incremental processes real repository commits" do
-    skip "Integration test - skipping for speed"
-  end
-  
-  
-  
-  
-  test "sync_commits with incremental mode makes progress on timeout" do
-    @repository.stubs(:sync_commits_incremental).returns(:timeout)
-    Rails.logger.expects(:info).with("Incremental sync made partial progress for test/repo")
-    
-    result = @repository.sync_commits(incremental: true)
-    
-    assert_equal true, result
-  end
-
-  # Incremental sync helper tests
-  test "get_oldest_commit_date returns correct date" do
-    Dir.mktmpdir do |dir|
-      # Create a test git repository
-      `git init #{dir} 2>&1`
-      
-      # Create commits with known dates
-      File.write("#{dir}/file1.txt", "content1")
-      `cd #{dir} && git add . && GIT_AUTHOR_DATE="2020-01-01T10:00:00Z" GIT_COMMITTER_DATE="2020-01-01T10:00:00Z" git -c user.name="Test" -c user.email="test@test.com" commit -m "First" 2>&1`
-      
-      File.write("#{dir}/file2.txt", "content2")
-      `cd #{dir} && git add . && GIT_AUTHOR_DATE="2020-06-01T10:00:00Z" GIT_COMMITTER_DATE="2020-06-01T10:00:00Z" git -c user.name="Test" -c user.email="test@test.com" commit -m "Second" 2>&1`
-      
-      oldest = @repository.get_oldest_commit_date(dir)
-      
-      assert_not_nil oldest
-      assert_equal Time.parse("2020-01-01T10:00:00Z"), oldest
-    end
-  end
-  
-  test "get_newest_commit_date returns correct date" do
-    Dir.mktmpdir do |dir|
-      # Create a test git repository
-      `git init #{dir} 2>&1`
-      
-      # Create commits with known dates
-      File.write("#{dir}/file1.txt", "content1")
-      `cd #{dir} && git add . && GIT_AUTHOR_DATE="2020-01-01T10:00:00Z" GIT_COMMITTER_DATE="2020-01-01T10:00:00Z" git -c user.name="Test" -c user.email="test@test.com" commit -m "First" 2>&1`
-      
-      File.write("#{dir}/file2.txt", "content2")
-      `cd #{dir} && git add . && GIT_AUTHOR_DATE="2020-06-01T10:00:00Z" GIT_COMMITTER_DATE="2020-06-01T10:00:00Z" git -c user.name="Test" -c user.email="test@test.com" commit -m "Second" 2>&1`
-      
-      newest = @repository.get_newest_commit_date(dir)
-      
-      assert_not_nil newest
-      assert_equal Time.parse("2020-06-01T10:00:00Z"), newest
-    end
-  end
-  
-  
-  # Git log tests
-  test "fetch_commits_internal parses git log output correctly" do
-    Dir.mktmpdir do |dir|
-      # Create a test git repository
-      `git init #{dir} 2>&1`
-      
-      # Create some test commits
-      File.write("#{dir}/file1.txt", "content1")
-      `cd #{dir} && git add file1.txt && git -c user.name="Test User" -c user.email="test@example.com" commit -m "First commit" 2>&1`
-      
-      File.write("#{dir}/file2.txt", "content2")
-      `cd #{dir} && git add file2.txt && git -c user.name="Another User" -c user.email="another@example.com" commit -m "Second commit" 2>&1`
-      
-      # Test fetch_commits_internal
-      commits = @repository.fetch_commits_internal(dir)
-      
-      assert_equal 2, commits.length
-      
-      # Check the most recent commit (second commit)
-      latest_commit = commits.first
-      assert_equal @repository.id, latest_commit[:repository_id]
-      assert_match(/^[a-f0-9]{40}$/, latest_commit[:sha])
-      assert_equal "Second commit", latest_commit[:message]
-      assert_equal "Another User <another@example.com>", latest_commit[:author]
-      assert_equal false, latest_commit[:merge]
-      assert_kind_of Array, latest_commit[:stats]
-      assert_equal 3, latest_commit[:stats].length
-      
-      # Check the first commit
-      first_commit = commits.last
-      assert_equal "First commit", first_commit[:message]
-      assert_equal "Test User <test@example.com>", first_commit[:author]
-    end
-  end
-
-  test "fetch_commits_internal handles merge commits" do
-    Dir.mktmpdir do |dir|
-      # Create a test git repository with a merge commit
-      `git init #{dir} 2>&1`
-      
-      # Create initial commit
-      File.write("#{dir}/file1.txt", "content1")
-      `cd #{dir} && git add file1.txt && git -c user.name="Test User" -c user.email="test@example.com" commit -m "Initial commit" 2>&1`
-      
-      # Get the default branch name (could be main or master)
-      default_branch = `cd #{dir} && git rev-parse --abbrev-ref HEAD 2>&1`.strip
-      
-      # Create a branch and add a commit
-      `cd #{dir} && git checkout -b feature 2>&1`
-      File.write("#{dir}/feature.txt", "feature content")
-      `cd #{dir} && git add feature.txt && git -c user.name="Test User" -c user.email="test@example.com" commit -m "Feature commit" 2>&1`
-      
-      # Go back to default branch and add another commit
-      `cd #{dir} && git checkout #{default_branch} 2>&1`
-      File.write("#{dir}/main.txt", "main content")
-      `cd #{dir} && git add main.txt && git -c user.name="Test User" -c user.email="test@example.com" commit -m "Main commit" 2>&1`
-      
-      # Merge the feature branch
-      `cd #{dir} && git -c user.name="Test User" -c user.email="test@example.com" merge feature --no-ff -m "Merge feature branch" 2>&1`
-      
-      commits = @repository.fetch_commits_internal(dir)
-      
-      # Find the merge commit (should be the most recent)
-      merge_commit = commits.first
-      assert_equal true, merge_commit[:merge], "Should detect merge commit"
-      assert_equal "Merge feature branch", merge_commit[:message]
-    end
-  end
-
-  test "fetch_commits_internal respects last_synced_commit" do
-    Dir.mktmpdir do |dir|
-      # Create a test git repository
-      `git init #{dir} 2>&1`
-      
-      # Create first commit
-      File.write("#{dir}/file1.txt", "content1")
-      `cd #{dir} && git add file1.txt && git -c user.name="Test User" -c user.email="test@example.com" commit -m "First commit" 2>&1`
-      first_sha = `cd #{dir} && git rev-parse HEAD`.strip
-      
-      # Create second commit
-      File.write("#{dir}/file2.txt", "content2")
-      `cd #{dir} && git add file2.txt && git -c user.name="Test User" -c user.email="test@example.com" commit -m "Second commit" 2>&1`
-      
-      # Set last_synced_commit to the first commit
-      @repository.update(last_synced_commit: first_sha, total_commits: 1)
-      
-      commits = @repository.fetch_commits_internal(dir)
-      
-      # Should only get the second commit
-      assert_equal 1, commits.length
-      assert_equal "Second commit", commits.first[:message]
-    end
-  end
-
-  test "fetch_commits_internal handles empty repository" do
-    Dir.mktmpdir do |dir|
-      # Create an empty git repository
-      `git init #{dir} 2>&1`
-      
-      commits = @repository.fetch_commits_internal(dir)
-      
-      assert_equal 0, commits.length
-    end
-  end
-
   # Class method tests
   test "find_or_create_from_host finds existing repository" do
     existing_repo = @host.repositories.create!(full_name: "existing/repo")
@@ -530,7 +208,7 @@ class RepositoryTest < ActiveSupport::TestCase
   test "clone_repository marks repository as not_found when deleted from GitHub" do
     Dir.mktmpdir do |dir|
       # Stub the git clone command to simulate a deleted repository error
-      @repository.stubs(:git_command).with('clone', '--filter=blob:none', '--no-checkout', '--single-branch', '--quiet', @repository.git_clone_url, anything).returns(
+      @repository.stubs(:git_command).with('clone', '--filter=blob:none', '--no-checkout', '--single-branch', '--quiet', @repository.git_clone_url, anything, timeout: Repository::CLONE_TIMEOUT).returns(
         ["", "fatal: could not read Username for 'https://github.com': No such device or address", stub(success?: false)]
       )
       
@@ -561,7 +239,7 @@ class RepositoryTest < ActiveSupport::TestCase
 
   test "clone_repository marks repository as not_found on remote: Not Found" do
     Dir.mktmpdir do |dir|
-      @repository.stubs(:git_command).with('clone', '--filter=blob:none', '--no-checkout', '--single-branch', '--quiet', @repository.git_clone_url, anything).returns(
+      @repository.stubs(:git_command).with('clone', '--filter=blob:none', '--no-checkout', '--single-branch', '--quiet', @repository.git_clone_url, anything, timeout: Repository::CLONE_TIMEOUT).returns(
         ["", "remote: Not Found\nfatal: repository 'https://github.com/test/repo.git/' not found", stub(success?: false)]
       )
 
@@ -586,7 +264,7 @@ class RepositoryTest < ActiveSupport::TestCase
   test "clone_repository raises transient CloneError for other failures" do
     Dir.mktmpdir do |dir|
       # Stub the git clone command to simulate a different error
-      @repository.stubs(:git_command).with('clone', '--filter=blob:none', '--no-checkout', '--single-branch', '--quiet', @repository.git_clone_url, anything).returns(
+      @repository.stubs(:git_command).with('clone', '--filter=blob:none', '--no-checkout', '--single-branch', '--quiet', @repository.git_clone_url, anything, timeout: Repository::CLONE_TIMEOUT).returns(
         ["", "fatal: unable to access 'https://github.com/test/repo.git/': Connection timed out", stub(success?: false)]
       )
       
@@ -600,40 +278,6 @@ class RepositoryTest < ActiveSupport::TestCase
     end
   end
 
-  test "sync_commits skips repositories marked as not_found" do
-    @repository.update(status: 'not_found')
-    
-    # Should not attempt to fetch commits
-    @repository.expects(:fetch_commits).never
-    @repository.expects(:sync_commits_incremental).never
-    @repository.expects(:sync_commits_regular).never
-    
-    result = @repository.sync_commits
-    
-    assert_nil result
-  end
-
-  test "sync_commits processes normally when status is nil" do
-    @repository.update(status: nil)
-    @repository.stubs(:sync_commits_incremental).returns(10)
-    
-    result = @repository.sync_commits(incremental: true)
-    
-    assert_equal 10, result
-  end
-
-  test "sync_commits processes normally when status is not 'not_found'" do
-    @repository.update(status: 'active')
-    @repository.stubs(:sync_commits_incremental).returns(10)
-    
-    result = @repository.sync_commits(incremental: true)
-    
-    assert_equal 10, result
-  end
-
-  # Removed test "incremental sync should update last_synced_commit correctly" as
-  # the mocking setup is too complex and fragile with the new implementation
-  
   # Co-author extraction tests
   test "parse_commit_output parses single line correctly" do
     # First test with a simple single-line message
@@ -677,85 +321,6 @@ class RepositoryTest < ActiveSupport::TestCase
     assert_match(/feat: add new feature/, commit[:message])
     assert_match(/This is the body/, commit[:message])
     assert_match(/with multiple lines/, commit[:message])
-  end
-
-  test "fetch_commits_internal handles multi-line commit messages" do
-    Dir.mktmpdir do |dir|
-      # Create a test git repository
-      `git init #{dir} 2>&1`
-      
-      # Create commit with multi-line message
-      File.write("#{dir}/file1.txt", "content1")
-      multi_line_message = "feat: update issue-notify to use repository_dispatch
-
-Switch from workflow_dispatch to repository_dispatch for cross-repo
-triggering of issue-detective workflow in claude-cli-internal.
-
-Changes:
-- Use gh api with repository_dispatch endpoint
-- Send issue_url in client_payload
-- Support ISSUE_NOTIFY_TOKEN secret for better permissions
-- Remove dependency on ISSUE_NOTIFY_WORKFLOW_NAME secret
-
-This enables automatic issue detective analysis when issues are
-opened in claude-code repository.
-
-🤖 Generated with [Claude Code](https://claude.ai/code)
-
-Co-Authored-By: Claude <noreply@anthropic.com>"
-      
-      `cd #{dir} && git add file1.txt && git -c user.name="Test User" -c user.email="test@example.com" commit -m "#{multi_line_message}" 2>&1`
-      
-      # Test fetch_commits_internal
-      commits = @repository.fetch_commits_internal(dir)
-      
-      assert_equal 1, commits.length
-      
-      commit = commits.first
-      assert_equal @repository.id, commit[:repository_id]
-      
-      # Check that the full message is captured, not just the first line
-      assert_match(/feat: update issue-notify to use repository_dispatch/, commit[:message])
-      assert_match(/Switch from workflow_dispatch to repository_dispatch/, commit[:message])
-      assert_match(/Changes:/, commit[:message])
-      assert_match(/This enables automatic issue detective analysis/, commit[:message])
-      assert_match(/Generated with \[Claude Code\]/, commit[:message])
-      assert_match(/Co-Authored-By: Claude/, commit[:message])
-      
-      # Check co-author extraction
-      assert_equal "noreply@anthropic.com", commit[:co_author_email]
-    end
-  end
-
-  test "fetch_commits_internal extracts co_author_email from commit messages" do
-    Dir.mktmpdir do |dir|
-      # Create a test git repository
-      `git init #{dir} 2>&1`
-      
-      # Create commit with co-author
-      File.write("#{dir}/file1.txt", "content1")
-      `cd #{dir} && git add file1.txt && git -c user.name="Main Author" -c user.email="main@example.com" commit -m "Fix bug
-
-Co-authored-by: Claude <noreply@anthropic.com>" 2>&1`
-      
-      # Create commit without co-author
-      File.write("#{dir}/file2.txt", "content2")
-      `cd #{dir} && git add file2.txt && git -c user.name="Solo Author" -c user.email="solo@example.com" commit -m "Regular commit" 2>&1`
-      
-      commits = @repository.fetch_commits_internal(dir)
-      
-      assert_equal 2, commits.length
-      
-      # Check commit without co-author (most recent)
-      solo_commit = commits.first
-      assert_equal "Regular commit", solo_commit[:message]
-      assert_nil solo_commit[:co_author_email]
-      
-      # Check commit with co-author
-      co_authored_commit = commits.last
-      assert_match(/Fix bug/, co_authored_commit[:message])
-      assert_equal "noreply@anthropic.com", co_authored_commit[:co_author_email]
-    end
   end
 
   test "parse_commit_output extracts co_author_email" do
@@ -805,104 +370,6 @@ Co-authored-by: Claude <noreply@anthropic.com>" 2>&1`
     # Check stats were parsed correctly  
     assert_equal [1, 1, 2], commits[0][:stats] # files, additions, deletions
     assert_equal [1, 3, 4], commits[1][:stats]
-  end
-
-  test "fetch_commits_batch includes co_author_email" do
-    Dir.mktmpdir do |dir|
-      # Create a test git repository
-      `git init #{dir} 2>&1`
-      
-      # Create commit with co-author
-      File.write("#{dir}/file1.txt", "content1")
-      `cd #{dir} && git add file1.txt && git -c user.name="Author" -c user.email="author@example.com" commit -m "Feature implementation
-
-Co-authored-by: Assistant <assistant@ai.com>" 2>&1`
-      
-      commits = @repository.fetch_commits_batch(dir, 0, 10)
-      
-      assert_equal 1, commits.length
-      assert_equal "assistant@ai.com", commits[0][:co_author_email]
-    end
-  end
-
-  test "sync_commits saves co_author_email to database" do
-    Dir.mktmpdir do |dir|
-      # Create a test git repository
-      `git init #{dir} 2>&1`
-      
-      # Create commits with and without co-authors
-      File.write("#{dir}/file1.txt", "content1")
-      `cd #{dir} && git add file1.txt && git -c user.name="Author1" -c user.email="author1@example.com" commit -m "First commit
-
-Co-authored-by: Helper <helper@example.com>" 2>&1`
-      
-      File.write("#{dir}/file2.txt", "content2")
-      `cd #{dir} && git add file2.txt && git -c user.name="Author2" -c user.email="author2@example.com" commit -m "Second commit" 2>&1`
-      
-      # Mock the clone_repository to use our test directory
-      @repository.stubs(:clone_repository).returns(nil)
-      @repository.stubs(:fetch_commits).returns(@repository.fetch_commits_internal(dir))
-      
-      # Run sync
-      @repository.sync_commits(incremental: false)
-      
-      # Check the commits were created with correct co_author_email
-      commits = @repository.commits
-      assert_equal 2, commits.count
-      
-      # Find commits by message since order might vary
-      first_commit = commits.find { |c| c.message.include?("First commit") }
-      assert_not_nil first_commit, "Should find first commit"
-      assert_equal "helper@example.com", first_commit.co_author_email
-      
-      second_commit = commits.find { |c| c.message == "Second commit" }
-      assert_not_nil second_commit, "Should find second commit"
-      assert_nil second_commit.co_author_email
-    end
-  end
-
-  test "co_author_email extraction is case insensitive" do
-    Dir.mktmpdir do |dir|
-      # Create a test git repository
-      `git init #{dir} 2>&1`
-      
-      # Create commits with different case variations
-      File.write("#{dir}/file1.txt", "content1")
-      `cd #{dir} && git add file1.txt && git -c user.name="Author" -c user.email="author@example.com" commit -m "Lowercase
-
-co-authored-by: Lower <lower@example.com>" 2>&1`
-      
-      File.write("#{dir}/file2.txt", "content2")
-      `cd #{dir} && git add file2.txt && git -c user.name="Author" -c user.email="author@example.com" commit -m "Uppercase
-
-CO-AUTHORED-BY: Upper <UPPER@EXAMPLE.COM>" 2>&1`
-      
-      commits = @repository.fetch_commits_internal(dir)
-      
-      assert_equal 2, commits.length
-      assert_equal "upper@example.com", commits[0][:co_author_email] # downcased
-      assert_equal "lower@example.com", commits[1][:co_author_email]
-    end
-  end
-
-  test "handles multiple co-authors by taking the first" do
-    Dir.mktmpdir do |dir|
-      # Create a test git repository
-      `git init #{dir} 2>&1`
-      
-      # Create commit with multiple co-authors
-      File.write("#{dir}/file1.txt", "content1")
-      `cd #{dir} && git add file1.txt && git -c user.name="Author" -c user.email="author@example.com" commit -m "Pair programming
-
-Co-authored-by: First <first@example.com>
-Co-authored-by: Second <second@example.com>" 2>&1`
-      
-      commits = @repository.fetch_commits_internal(dir)
-      
-      assert_equal 1, commits.length
-      # Should extract only the first co-author
-      assert_equal "first@example.com", commits[0][:co_author_email]
-    end
   end
 
   test "sync_details fetches repo metadata via the lookup endpoint" do
@@ -1115,6 +582,290 @@ Co-authored-by: Claude <noreply@anthropic.com>" 2>&1`
       assert_equal 1, @repository.commits.with_co_author.count
       assert_equal "noreply@anthropic.com", @repository.commits.with_co_author.first.co_author_email
     end
+  end
+
+  test "sync_commits_batch adds new commits without rewriting stored ones" do
+    @repository.commits.delete_all
+
+    Dir.mktmpdir do |dir|
+      repo_dir = File.join(dir, "repo")
+      `git init #{repo_dir} 2>&1`
+      commit = ->(name) do
+        File.write("#{repo_dir}/#{name}.txt", name)
+        `cd #{repo_dir} && git add . && git -c user.name="Main" -c user.email="main@example.com" commit -m "#{name}" 2>&1`
+      end
+      commit.call("first")
+      commit.call("second")
+      @repository.sync_commits_batch(repo_dir)
+
+      # A row's physical location changes whenever Postgres rewrites it.
+      locations = -> { @repository.commits.order(:id).pluck(:sha, Arel.sql("ctid::text")).to_h }
+      stored = locations.call
+      assert_equal 2, stored.size
+
+      commit.call("third")
+      @repository.sync_commits_batch(repo_dir)
+
+      after = locations.call
+      assert_equal 3, after.size
+      assert_equal stored, after.slice(*stored.keys)
+    end
+  end
+
+  def build_git_repo(dir, *names)
+    repo_dir = File.join(dir, "repo")
+    `git init #{repo_dir} 2>&1` unless File.directory?(repo_dir)
+    names.each do |name|
+      File.write("#{repo_dir}/#{name}.txt", name)
+      `cd #{repo_dir} && git add . && git -c user.name="Main" -c user.email="main@example.com" commit -m "#{name}" 2>&1`
+    end
+    repo_dir
+  end
+
+  test "sync_commits_batch reads only the commits added since the last complete sync" do
+    @repository.commits.delete_all
+
+    Dir.mktmpdir do |dir|
+      repo_dir = build_git_repo(dir, "first", "second")
+      @repository.sync_commits_batch(repo_dir)
+      head = `git -C #{repo_dir} rev-parse HEAD`.strip
+      assert_equal head, @repository.reload.stored_commits_sha
+
+      build_git_repo(dir, "third")
+      Commit.expects(:insert_all).once.with { |rows, **| rows.map { |row| row[:message] } == ["third"] }
+      @repository.sync_commits_batch(repo_dir)
+
+      assert_equal `git -C #{repo_dir} rev-parse HEAD`.strip, @repository.reload.stored_commits_sha
+    end
+  end
+
+  test "sync_commits_batch does nothing when HEAD has not moved" do
+    @repository.commits.delete_all
+
+    Dir.mktmpdir do |dir|
+      repo_dir = build_git_repo(dir, "first")
+      @repository.sync_commits_batch(repo_dir)
+
+      Commit.expects(:insert_all).never
+      @repository.expects(:commits).never
+      assert_equal 0, @repository.sync_commits_batch(repo_dir)
+    end
+  end
+
+  test "sync_commits_batch reads the whole history again after it is rewritten" do
+    @repository.commits.delete_all
+
+    Dir.mktmpdir do |dir|
+      repo_dir = build_git_repo(dir, "first", "second")
+      @repository.sync_commits_batch(repo_dir)
+
+      `cd #{repo_dir} && git -c user.name="Main" -c user.email="main@example.com" commit --amend -m "second, reworded" 2>&1`
+      build_git_repo(dir, "third")
+      @repository.sync_commits_batch(repo_dir)
+
+      messages = Commit.where(repository_id: @repository.id).pluck(:message)
+      assert_includes messages, "second, reworded"
+      assert_includes messages, "third"
+      assert_equal `git -C #{repo_dir} rev-parse HEAD`.strip, @repository.reload.stored_commits_sha
+    end
+  end
+
+  test "sync_commits_batch reads the whole history of a repository with no stored_commits_sha" do
+    @repository.commits.delete_all
+
+    Dir.mktmpdir do |dir|
+      repo_dir = build_git_repo(dir, "first", "second")
+      # As many rows as HEAD has commits, left behind by a history that was since rewritten.
+      2.times { |i| create(:commit, repository: @repository, sha: i.to_s * 40) }
+
+      @repository.sync_commits_batch(repo_dir)
+
+      stored = Commit.where(repository_id: @repository.id).pluck(:sha)
+      assert_empty `git -C #{repo_dir} rev-list HEAD`.split - stored
+      assert_equal `git -C #{repo_dir} rev-parse HEAD`.strip, @repository.reload.stored_commits_sha
+    end
+  end
+
+  test "sync_commits_batch resumes an unfinished read even after HEAD moves on" do
+    @repository.commits.delete_all
+    @repository.stubs(:commit_batch_size).returns(1)
+    @repository.stubs(:sync_time_limit).returns(0)
+
+    Dir.mktmpdir do |dir|
+      repo_dir = build_git_repo(dir, "first", "second", "third")
+      first_head = `git -C #{repo_dir} rev-parse HEAD`.strip
+
+      @repository.sync_commits_batch(repo_dir)
+      assert_nil @repository.reload.stored_commits_sha
+      assert_equal [first_head, 1], [@repository.commits_scan_sha, @repository.commits_scan_offset]
+
+      build_git_repo(dir, "fourth")
+      head = `git -C #{repo_dir} rev-parse HEAD`.strip
+      @repository.sync_commits_batch(repo_dir)
+      assert_equal [first_head, 2], [@repository.reload.commits_scan_sha, @repository.commits_scan_offset]
+
+      # The old target is finished as time runs out, which leaves the newer HEAD unread.
+      @repository.sync_commits_batch(repo_dir)
+      assert_equal [first_head, head, 0], @repository.reload.values_at(:stored_commits_sha, :commits_scan_sha, :commits_scan_offset)
+
+      @repository.stubs(:sync_time_limit).returns(300)
+      @repository.sync_commits_batch(repo_dir)
+
+      assert_equal `git -C #{repo_dir} rev-parse HEAD`.strip, @repository.reload.stored_commits_sha
+      assert_nil @repository.commits_scan_sha
+      assert_equal %w[first fourth second third], Commit.where(repository_id: @repository.id).pluck(:message).sort
+    end
+  end
+
+  test "sync_commits_batch redacts a committer hidden while a page was being stored" do
+    @repository.commits.delete_all
+    host = @repository.host
+    @repository.define_singleton_method(:fetch_commits_paginated) do |*args|
+      rows = super(*args)
+      host.committers.create!(emails: ['main@example.com'], hidden: true)
+      rows
+    end
+
+    Dir.mktmpdir do |dir|
+      @repository.sync_commits_batch(build_git_repo(dir, "first"))
+
+      assert_equal ['redacted <redacted>'], Commit.where(repository_id: @repository.id).pluck(:author)
+    end
+  end
+
+  test "a pushed sync carries on an unfinished read when HEAD has not moved" do
+    @repository.update_columns(last_synced_commit: "a" * 40, commits_scan_sha: "a" * 40, commits_scan_offset: 5)
+    @repository.stubs(:should_skip_sync?).returns(false)
+    @repository.stubs(:fetch_head_sha).returns("a" * 40)
+    @repository.expects(:clone_repository).raises(Repository::CloneError, "stop here")
+
+    @repository.sync_all(pushed: true)
+  end
+
+  test "a pushed sync returns early when HEAD has not moved and nothing is unread" do
+    @repository.update_columns(last_synced_commit: "a" * 40, stored_commits_sha: "a" * 40)
+    @repository.stubs(:should_skip_sync?).returns(false)
+    @repository.stubs(:fetch_head_sha).returns("a" * 40)
+    @repository.expects(:clone_repository).never
+
+    @repository.sync_all(pushed: true)
+  end
+
+  test "a pushed sync reads commits that an earlier failed sync never stored" do
+    @repository.update_columns(last_synced_commit: "a" * 40, stored_commits_sha: nil)
+    @repository.stubs(:should_skip_sync?).returns(false)
+    @repository.stubs(:fetch_head_sha).returns("a" * 40)
+    @repository.expects(:clone_repository).raises(Repository::CloneError, "stop here")
+
+    @repository.sync_all(pushed: true)
+  end
+
+  test "sync_commits_batch drops a marker for a read that is no longer needed" do
+    @repository.commits.delete_all
+
+    Dir.mktmpdir do |dir|
+      repo_dir = build_git_repo(dir, "first")
+      @repository.sync_commits_batch(repo_dir)
+      @repository.update_columns(commits_scan_sha: "b" * 40, commits_scan_offset: 7)
+
+      @repository.sync_commits_batch(repo_dir)
+
+      assert_equal [nil, nil], @repository.reload.values_at(:commits_scan_sha, :commits_scan_offset)
+    end
+  end
+
+  test "sync_commits_batch stores a new commit with an empty message" do
+    @repository.commits.delete_all
+
+    Dir.mktmpdir do |dir|
+      repo_dir = build_git_repo(dir, "first")
+      @repository.sync_commits_batch(repo_dir)
+
+      `cd #{repo_dir} && git -c user.name="Main" -c user.email="main@example.com" commit --allow-empty --allow-empty-message -m "" 2>&1`
+      @repository.sync_commits_batch(repo_dir)
+
+      head = `git -C #{repo_dir} rev-parse HEAD`.strip
+      assert_equal "", Commit.find_by!(repository_id: @repository.id, sha: head).message
+      assert_equal head, @repository.reload.stored_commits_sha
+    end
+  end
+
+  test "sync_commits_batch keeps stored_commits_sha when git cannot read the history" do
+    @repository.commits.delete_all
+
+    Dir.mktmpdir do |dir|
+      repo_dir = build_git_repo(dir, "first")
+      @repository.sync_commits_batch(repo_dir)
+      stored = @repository.reload.stored_commits_sha
+      build_git_repo(dir, "second")
+
+      @repository.stubs(:fetch_commits_paginated).raises(Repository::SyncError, "git log failed")
+
+      assert_raises(Repository::SyncError) { @repository.sync_commits_batch(repo_dir) }
+      assert_equal stored, @repository.reload.stored_commits_sha
+    end
+  end
+
+  test "counting and reading commits raise when git fails" do
+    Dir.mktmpdir do |dir|
+      assert_raises(Repository::SyncError) { @repository.count_commits_in_repo(dir) }
+      assert_raises(Repository::SyncError) { @repository.fetch_commits_paginated(dir, 0, 10) }
+    end
+  end
+
+  test "git_command times out when a child keeps its output open after git exits" do
+    started = Time.now
+
+    assert_raises(Repository::TimeoutError) do
+      @repository.git_command("-c", "alias.linger=!sleep 30 &", "linger", timeout: 1)
+    end
+
+    assert_operator Time.now - started, :<, 10
+  end
+
+  test "sync_all with force clears stored_commits_sha before reading commits" do
+    @repository.update_columns(stored_commits_sha: "a" * 40)
+    @repository.stubs(:should_skip_sync?).returns(false)
+    @repository.stubs(:clone_repository).raises(Repository::CloneError, "gone")
+
+    @repository.sync_all(force: true)
+
+    assert_nil @repository.reload.stored_commits_sha
+  end
+
+  test "git_command kills git and its children when it times out" do
+    Dir.mktmpdir do |dir|
+      pid_file = File.join(dir, "pid")
+      started = Time.now
+
+      assert_raises(Repository::TimeoutError) do
+        @repository.git_command("-c", "alias.slow=!echo $$ > #{pid_file}; sleep 30", "slow", timeout: 1)
+      end
+
+      assert_operator Time.now - started, :<, 10
+      pid = File.read(pid_file).to_i
+      assert_operator pid, :>, 0
+      alive = 20.times.any? do
+        sleep 0.1
+        begin
+          Process.kill(0, pid)
+          false
+        rescue Errno::ESRCH
+          true
+        end
+      end
+      assert alive, "the process git started is still running"
+    end
+  end
+
+  test "sync_all marks a repository too_large when the clone times out" do
+    @repository.stubs(:should_skip_sync?).returns(false)
+    @repository.stubs(:git_command).raises(Repository::TimeoutError, "git clone timed out after 60 seconds")
+
+    @repository.sync_all
+
+    assert_equal "too_large", @repository.reload.status
+    assert_not_nil @repository.last_synced_at
   end
 
   test "count_commits_internal with wrong directory returns empty hash" do

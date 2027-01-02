@@ -70,7 +70,22 @@ class Host < ApplicationRecord
   end
 
   def hidden_committer_emails
-    committers.where(hidden: true).pluck(:emails).flatten.compact.to_set
+    committers.where(hidden: true).pluck(:emails).flatten.compact.map(&:downcase).to_set
+  end
+
+  # Reads every stored commit, so it also reaches rows the per-committer scrub cannot find.
+  def scrub_hidden_commits(batch_size: 5_000_000)
+    emails = hidden_committer_emails
+    total = 0
+    return total if emails.empty?
+
+    last_id = Commit.maximum(:id).to_i
+    (1..last_id).step(batch_size) do |first_id|
+      total += Commit.where(id: first_id...(first_id + batch_size), repository_id: repositories.select(:id))
+                     .redact_identities(emails)
+      yield [first_id + batch_size - 1, last_id].min, last_id, total if block_given?
+    end
+    total
   end
 
   def sync_repository_async(full_name, remote_ip = '0.0.0.0')

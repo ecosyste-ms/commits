@@ -17,6 +17,9 @@ namespace :takedown do
     committers.each do |c|
       c.update!(hidden: true)
       puts "[commits] hidden committer #{host.name}/#{c.login}"
+      c.scrub_stored_identity do |repo, redacted|
+        puts "[commits] scrubbed #{repo.full_name} (#{redacted} commit rows)"
+      end
     end
 
     repos = host.repositories.where('lower(owner) = ?', login.downcase)
@@ -37,24 +40,32 @@ namespace :takedown do
     host = Host.find_by_name(host_name)
     abort "Host #{host_name} not found" if host.nil?
 
-    committer = host.committers.email(email).first
-    committer ||= host.committers.create!(emails: [email])
-    committer.update!(hidden: true)
-    puts "[commits] hidden committer #{host.name}/#{email}"
+    # Nothing keeps an address on one profile, so every profile holding it is hidden.
+    committers = host.committers.email_ignoring_case(email).to_a
+    committers = [host.committers.create!(emails: [email])] if committers.empty?
 
     repo_count = 0
-    host.repositories.committer_email(email).find_each do |repo|
-      Contribution.find_or_create_by!(repository_id: repo.id, committer_id: committer.id)
-      repo.update_columns(
-        committers: repo.redact_committers(repo.committers || []),
-        past_year_committers: repo.redact_committers(repo.past_year_committers || [])
-      )
-      redacted = repo.commits.where("author LIKE ? OR committer LIKE ?", "%<#{email}>%", "%<#{email}>%")
-                     .update_all(author: 'redacted <redacted>', committer: 'redacted <redacted>')
-      puts "[commits] scrubbed #{repo.full_name} (#{redacted} commit rows)"
-      repo_count += 1
+    committers.each do |committer|
+      committer.update!(hidden: true)
+      puts "[commits] hidden committer #{host.name}/#{committer}"
+      committer.scrub_stored_identity do |repo, redacted|
+        puts "[commits] scrubbed #{repo.full_name} (#{redacted} commit rows)"
+        repo_count += 1
+      end
     end
     puts "[commits] scrubbed #{repo_count} repositories for #{host.name}/#{email}"
+  end
+
+  desc "Scrub every hidden committer from all stored commits; reads the whole commits table. [HOST=GitHub]"
+  task scrub_commits: :environment do
+    host_name = ENV['HOST'] || 'GitHub'
+    host = Host.find_by_name(host_name)
+    abort "Host #{host_name} not found" if host.nil?
+
+    total = host.scrub_hidden_commits do |done_id, last_id, redacted|
+      puts "[commits] read to commit id #{done_id} of #{last_id} (#{redacted} commit rows scrubbed)"
+    end
+    puts "[commits] scrubbed #{total} commit rows for #{host.name}"
   end
 
   desc "Report what exists for a user. LOGIN=username [HOST=GitHub]"
