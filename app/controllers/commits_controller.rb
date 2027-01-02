@@ -10,7 +10,7 @@ class CommitsController < ApplicationController
     scope = scope.since(params[:since]) if params[:since].present?
     scope = scope.until(params[:until]) if params[:until].present?
 
-    sort = sanitize_sort(Commit.sortable_columns, default: 'timestamp')
+    sort = @repository.commits_sort_for_display(sanitize_sort(Commit.sortable_columns, default: 'timestamp'))
     if params[:order] == 'asc'
       scope = scope.order(sort.asc)
     else
@@ -18,6 +18,7 @@ class CommitsController < ApplicationController
     end
 
     @pagy, @commits = pagy_countless(scope)
-    fresh_when @commits, public: true
+    @commits = @repository.commits_for_display(@commits)
+    fresh_when etag: @repository.commits_etag(@commits), last_modified: @repository.commits_last_modified(@commits), public: true
   end
 end

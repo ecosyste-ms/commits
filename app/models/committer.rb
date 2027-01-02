@@ -10,6 +10,7 @@ class Committer < ApplicationRecord
 
   belongs_to :host
   scope :email, ->(email) { where("emails @> ARRAY[?]::varchar[]", email) }
+  scope :email_ignoring_case, ->(email) { where("EXISTS (SELECT 1 FROM unnest(emails) AS e WHERE lower(e) = ?)", email.downcase) }
   scope :visible, -> { where(hidden: false) }
 
   has_many :contributions, dependent: :destroy
@@ -30,6 +31,27 @@ class Committer < ApplicationRecord
 
   def repositories_count
     contributions.count
+  end
+
+  # Syncs only redact commits as they are first stored, so hiding a committer has to scrub the rows already there.
+  # This finds repositories through their committer summaries and contributions, which leave out
+  # someone who only committed other people's patches. Host#scrub_hidden_commits covers those.
+  def scrub_stored_identity
+    addresses = emails.to_a.compact
+    return if addresses.empty?
+
+    listed = host.repositories.committer_emails(addresses)
+    contributed = host.repositories.where(id: contributions.select(:repository_id))
+    listed.or(contributed).find_each do |repo|
+      Contribution.find_or_create_by!(repository_id: repo.id, committer_id: id)
+      repo.update_columns(
+        committers: repo.redact_committers(repo.committers || []),
+        past_year_committers: repo.redact_committers(repo.past_year_committers || []),
+        updated_at: Time.current
+      )
+      redacted = repo.commits.redact_identities(addresses)
+      yield repo, redacted if block_given?
+    end
   end
 
   def update_commits_count

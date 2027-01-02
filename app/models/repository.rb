@@ -20,6 +20,7 @@ class Repository < ApplicationRecord
   
   # Time when multi-line commit message fix was deployed
   MULTILINE_FIX_TIME = Time.parse('2025-09-05T21:42:32+01:00').freeze
+  CLONE_TIMEOUT = 60
   
   belongs_to :host
 
@@ -50,7 +51,11 @@ class Repository < ApplicationRecord
     )", login)
   }
 
-  scope :committer_email, ->(email) { 
+  scope :committer_emails, ->(emails) {
+    listed = "EXISTS (SELECT 1 FROM json_array_elements(%s::json) AS j WHERE lower(j->>'email') IN (:emails))"
+    where("#{listed % 'committers'} OR #{listed % 'past_year_committers'}", emails: emails.map(&:downcase))
+  }
+  scope :committer_email, ->(email) {
     where("EXISTS (
       SELECT 1 FROM json_array_elements(committers::json) AS j
       WHERE j->>'email' = ?
@@ -146,27 +151,53 @@ class Repository < ApplicationRecord
   end
 
   def hidden_committer_emails
-    @hidden_committer_emails ||= host.hidden_committer_emails
+    @hidden_committer_emails ||= hidden_committer_rows.flat_map(&:first).compact.map(&:downcase).to_set
+  end
+
+  def hidden_committer_rows
+    @hidden_committer_rows ||= host.committers.where(hidden: true).pluck(:emails, :updated_at)
   end
 
   def redact_committers(list)
     return list if hidden_committer_emails.empty?
-    list.reject { |c| hidden_committer_emails.include?(c[:email] || c['email']) }
+    list.reject { |c| hidden_committer_emails.include?((c[:email] || c['email']).to_s.downcase) }
   end
 
   def redact_commits(list)
     return list if hidden_committer_emails.empty?
     list.each do |c|
-      c[:author] = 'redacted <redacted>' if hidden_author?(c[:author])
-      c[:committer] = 'redacted <redacted>' if hidden_author?(c[:committer])
+      c[:author] = Commit::REDACTED_IDENTITY if hidden_author?(c[:author])
+      c[:committer] = Commit::REDACTED_IDENTITY if hidden_author?(c[:committer])
     end
     list
+  end
+
+  # Stored rows can still name a committer hidden after they were written, so reads mask them too.
+  def commits_for_display(records)
+    redact_commits(records.to_a)
+  end
+
+  def commits_etag(records)
+    [records, hidden_committer_emails.sort]
+  end
+
+  # Hiding a committer changes what a page shows without touching its commit rows.
+  # A date has one-second precision, too coarse to show that a committer was hidden just after
+  # a page was last served, so pages on a host with hidden committers are validated by ETag alone.
+  def commits_last_modified(records)
+    records.map(&:updated_at).compact.max if hidden_committer_rows.empty?
+  end
+
+  # Ordering by the stored identity would place a masked row by the name it hides.
+  def commits_sort_for_display(sort)
+    return sort unless %w[author committer].include?(sort.to_s) && hidden_committer_emails.any?
+    Arel.sql(Commit.masked_identity_sql(sort.to_s, hidden_committer_emails))
   end
 
   def hidden_author?(str)
     return false if str.blank?
     email = str[/<([^>]+)>/, 1]
-    email && hidden_committer_emails.include?(email)
+    email && hidden_committer_emails.include?(email.downcase)
   end
 
   def sync_async(remote_ip = '0.0.0.0')
@@ -250,9 +281,31 @@ class Repository < ApplicationRecord
     )
   end
 
-  def git_command(*args)
+  def git_command(*args, timeout: nil)
     require 'open3'
-    Open3.capture3(git_env_no_prompt, 'git', *args)
+    return Open3.capture3(git_env_no_prompt, 'git', *args) unless timeout
+
+    # Its own process group, so a timeout also kills the helpers git spawns.
+    Open3.popen3(git_env_no_prompt, 'git', *args, pgroup: true) do |stdin, stdout, stderr, wait_thread|
+      stdin.close
+      readers = [stdout, stderr].map do |io|
+        Thread.new { io.read }.tap { |thread| thread.report_on_exception = false }
+      end
+      # A helper can hold the pipes open after git exits, so the readers share git's deadline.
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+      finished = [wait_thread, *readers].all? do |thread|
+        thread.join([deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC), 0].max)
+      end
+      unless finished
+        begin
+          Process.kill('KILL', -wait_thread.pid)
+        rescue Errno::ESRCH
+          nil
+        end
+        raise TimeoutError, "git #{args.first} timed out after #{timeout} seconds"
+      end
+      [*readers.map(&:value), wait_thread.value]
+    end
   end
 
   def default_branch
@@ -294,8 +347,8 @@ class Repository < ApplicationRecord
     repo_path = File.join(dir, "repo")
     # --filter=blob:none + --no-checkout: we only read commit metadata (log/shortlog),
     # so skip blob fetch and working-tree write entirely
-    output, error, status = git_command('clone', '--filter=blob:none', '--no-checkout', '--single-branch', '--quiet', git_clone_url, repo_path)
-    
+    output, error, status = git_command('clone', '--filter=blob:none', '--no-checkout', '--single-branch', '--quiet', git_clone_url, repo_path, timeout: CLONE_TIMEOUT)
+
     unless status.success?
       full_output = [output, error].compact.join("\n")
       # Check if the repository has been deleted from GitHub or is private
@@ -343,7 +396,9 @@ class Repository < ApplicationRecord
 
     if pushed
       head = fetch_head_sha
-      return if head.blank? || head == last_synced_commit
+      return if head.blank?
+      # last_synced_commit is saved before commits are stored, so it cannot show that they were.
+      return if head == last_synced_commit && commits_scan_sha.blank? && (stored_commits_sha == head || !store_commits?)
     end
 
     # Automatically force sync if repository was last synced before multi-line commit message fix
@@ -354,17 +409,19 @@ class Repository < ApplicationRecord
     
     # If forcing, clear existing data
     if force
-      commits.delete_all
-      update_columns(last_synced_commit: nil, total_commits: 0)
+      transaction do
+        commits.delete_all
+        update_columns(last_synced_commit: nil, stored_commits_sha: nil, commits_scan_sha: nil, commits_scan_offset: nil, total_commits: 0)
+      end
     end
     
     begin
       Dir.mktmpdir do |dir|
         # Clone repository once
         begin
-          Timeout.timeout(60) { clone_repository(dir) }
-        rescue Timeout::Error
-          raise TimeoutError, "Clone timed out for #{full_name} after 60 seconds"
+          clone_repository(dir)
+        rescue TimeoutError
+          raise TimeoutError, "Clone timed out for #{full_name} after #{CLONE_TIMEOUT} seconds"
         end
         
         repo_dir = File.join(dir, "repo")
@@ -666,217 +723,10 @@ class Repository < ApplicationRecord
     end
   end
 
-  def fetch_commits
-    commits = []
-    Dir.mktmpdir do |dir|
-      clone_repository(dir)
-      repo_dir = File.join(dir, "repo")
-      commits = fetch_commits_internal(repo_dir)
-    end
-    commits
-  end
-  
-  def fetch_commits_in_batches(&block)
-    Dir.mktmpdir do |dir|
-      clone_repository(dir)
-      repo_dir = File.join(dir, "repo")
-      
-      offset = 0
-      batch_size = 5000
-      
-      loop do
-        batch = fetch_commits_batch(repo_dir, offset, batch_size)
-        break if batch.empty?
-        
-        yield batch
-        offset += batch_size
-        
-        # Stop if we got less than batch_size (end of commits)
-        break if batch.size < batch_size
-      end
-    end
-  end
-  
-  def fetch_commits_batch(dir, offset, limit)
-    head_check = `git #{git_dir_arg(dir.shellescape)} rev-parse HEAD 2>/dev/null`.strip
-    return [] if head_check.empty?
-    
-    format = "%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce%x00%aI%x00%B"
-    
-    git_cmd = ["git"] + git_dir_args(dir) + ["log", "--format=#{format}", "--numstat", "-z", 
-               "--skip=#{offset}", "-n", limit.to_s]
-    
-    if last_synced_commit && total_commits && total_commits > 0
-      git_cmd << "#{last_synced_commit}..HEAD"
-    else
-      git_cmd << "HEAD"
-    end
-    
-    require 'open3'
-    output, _stderr, _status = Open3.capture3(*git_cmd)
-    # Force UTF-8 encoding and replace invalid characters
-    output = output.force_encoding('UTF-8')
-    unless output.valid_encoding?
-      output = output.encode('UTF-8', invalid: :replace, undef: :replace, replace: '?')
-    end
-    
-    # Same parsing logic as fetch_commits_internal
-    commits = []
-    repo_id = id
-    
-    fields = output.chomp("\0").split("\0")
-    
-    i = 0
-    while i < fields.length
-      # Need at least 8 fields for a complete commit
-      break if i + 7 >= fields.length
-      
-      sha = fields[i]
-      parents = fields[i + 1]
-      author_name = fields[i + 2]
-      author_email = fields[i + 3]
-      committer_name = fields[i + 4]
-      committer_email = fields[i + 5]
-      timestamp = fields[i + 6]
-      message = fields[i + 7]
-      
-      # Move to next set of fields
-      i += 8
-      
-      # Check if there's numstat data (it would be the next field)
-      additions = 0
-      deletions = 0
-      files = 0
-      
-      # Skip numstat parsing if present
-      if i < fields.length && fields[i].match(/^\d+\t\d+\t/)
-        # Has numstat, skip it
-        i += 1
-      end
-      
-      cleaned_message = message.strip
-      
-      commits << {
-        repository_id: repo_id,
-        sha: sha,
-        message: cleaned_message,
-        timestamp: timestamp,
-        merge: parents.include?(' '),
-        author: "#{author_name} <#{author_email}>",
-        committer: "#{committer_name} <#{committer_email}>",
-        stats: [additions, deletions, files],
-        co_author_email: Commit.extract_co_author_from_message(cleaned_message)
-      }
-    end
-
-    redact_commits(commits)
-  end
-
   def commits_count
     commits.count
   end
 
-  def fetch_commits_internal(dir)
-    head_check = `git #{git_dir_arg(dir.shellescape)} rev-parse HEAD 2>/dev/null`.strip
-    return [] if head_check.empty?
-    
-    # Use NUL delimiter to safely handle multi-line commit messages
-    # %B gets the full commit message including body (not just subject line)
-    format = "%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce%x00%aI%x00%B"
-    
-    git_cmd = ["git"] + git_dir_args(dir) + ["log", "--format=#{format}", "--numstat", "-z", "-n", "5000"]
-    
-    if last_synced_commit && total_commits && total_commits > 0
-      git_cmd << "#{last_synced_commit}..HEAD"
-    else
-      git_cmd << "HEAD"
-    end
-    
-    require 'open3'
-    output, _stderr, _status = Open3.capture3(*git_cmd)
-    # Force UTF-8 encoding and replace invalid characters
-    output = output.force_encoding('UTF-8')
-    unless output.valid_encoding?
-      output = output.encode('UTF-8', invalid: :replace, undef: :replace, replace: '?')
-    end
-    
-    commits = []
-    repo_id = id # Cache to avoid repeated method calls
-    
-    # Git log with -z flag adds an extra NUL after the format string output
-    # So we get: sha\0parents\0author_name\0author_email\0committer_name\0committer_email\0timestamp\0message\0numstat\0
-    # Split and process in groups of 8 fields (the message field ends with the format, numstat is separate)
-    
-    # Remove any trailing NUL bytes and split
-    fields = output.chomp("\0").split("\0")
-    
-    # Process commits - with -z flag, each commit's format output ends, then numstat follows
-    i = 0
-    while i < fields.length
-      # Need at least 8 fields for a complete commit
-      break if i + 7 >= fields.length
-      
-      sha = fields[i]
-      parents = fields[i + 1]
-      author_name = fields[i + 2]
-      author_email = fields[i + 3]
-      committer_name = fields[i + 4]
-      committer_email = fields[i + 5]
-      timestamp = fields[i + 6]
-      message = fields[i + 7]
-      
-      # Move to next set of fields
-      i += 8
-      
-      # Check if there's numstat data (it would be the next field)
-      additions = 0
-      deletions = 0
-      files = 0
-      
-      # Skip numstat parsing if present (would be in fields[i] if exists)
-      if i < fields.length && fields[i].match(/^\d+\t\d+\t/)
-        # Has numstat, skip it
-        i += 1
-      end
-      
-      cleaned_message = message.strip
-      
-      commits << {
-        repository_id: repo_id,
-        sha: sha,
-        message: cleaned_message,
-        timestamp: timestamp,
-        merge: parents.include?(' '),
-        author: "#{author_name} <#{author_email}>",
-        committer: "#{committer_name} <#{committer_email}>",
-        stats: [additions, deletions, files],
-        co_author_email: Commit.extract_co_author_from_message(cleaned_message)
-      }
-    end
-
-    redact_commits(commits)
-  end
-
-  def sync_commits(incremental: true)
-    # Skip syncing if repository is not found
-    return if status == 'not_found'
-    
-    if incremental
-      # Use incremental sync by default for better performance and resumability
-      result = sync_commits_incremental
-      
-      # Handle timeout as partial progress
-      if result == :timeout
-        Rails.logger.info "Incremental sync made partial progress for #{full_name}"
-        return true
-      end
-      
-      result
-    else
-      sync_commits_regular
-    end
-  end
-  
   # forks repeat their parent's history and huge single-author repos are generated data;
   # totals are still counted from the clone
   def store_commits?
@@ -885,403 +735,107 @@ class Repository < ApplicationRecord
   end
 
   def sync_commits_batch(repo_dir, force: false)
-    # Sync commits using simple batch pagination
     start_time = Time.now
-    timeout_duration = 300 # 5 minutes
     total_processed = 0
-    
+
     begin
-      # Count total commits in the repository
-      total_repo_commits = count_commits_in_repo(repo_dir)
-      
-      # Check what we already have
-      existing_count = commits.count
-      
-      # Quick check: if we already have all commits, we're done (unless force is true)
-      if (existing_count >= total_repo_commits && !force) || !store_commits?
-        # Just update the last_synced_commit to current HEAD
-        head_sha, _error, head_status = git_command(*git_dir_args(repo_dir), 'rev-parse', 'HEAD')
-        if head_status.success? && head_sha.strip.present?
-          update_columns(
-            last_synced_commit: head_sha.strip,
-            last_synced_at: Time.current
-          )
-        end
-        return existing_count
-      end
-      
-      # Adjust batch size based on repo size
-      batch_size = if total_repo_commits > 100000
-        10000
-      elsif total_repo_commits > 50000
-        5000
-      elsif total_repo_commits > 10000
-        2000
-      else
-        1000
-      end
-      
-      # Process commits in batches using --skip and -n
-      offset = 0
-      
-      loop do
-        break if (Time.now - start_time) >= timeout_duration
-        
-        # Fetch a batch of commits
-        batch = fetch_commits_paginated(repo_dir, offset, batch_size, last_synced_commit)
-        
-        break if batch.empty?
-        
-        # Clean the batch
-        cleaned_batch = batch.map do |commit|
-          commit.transform_values do |value|
-            value.is_a?(String) ? value.gsub("\u0000", '') : value
+      head_sha, _error, head_status = git_command(*git_dir_args(repo_dir), 'rev-parse', 'HEAD')
+      head_sha = head_status.success? ? head_sha.strip.presence : nil
+      return 0 unless head_sha
+
+      update_columns(stored_commits_sha: nil, commits_scan_sha: nil, commits_scan_offset: nil) if force
+      out_of_time = false
+
+      until !store_commits? || stored_commits_sha == head_sha || out_of_time
+        # An unfinished read carries on towards the HEAD it started from: commits added since
+        # would shift every offset counted from the new HEAD.
+        resuming = commits_scan_sha.present? && commit_ancestor?(repo_dir, commits_scan_sha)
+        target = resuming ? commits_scan_sha : head_sha
+        offset = resuming ? commits_scan_offset.to_i : 0
+        # Everything up to stored_commits_sha is already stored, unless history was rewritten since.
+        # Checked against the target so a resumed read keeps the range its offset was counted in.
+        since = stored_commits_sha && commit_ancestor?(repo_dir, stored_commits_sha, target) ? stored_commits_sha : nil
+        commits_to_read = count_commits_in_repo(repo_dir, since, target)
+        batch_size = commit_batch_size(commits_to_read)
+
+        while offset < commits_to_read && !out_of_time
+          hidden_before = hidden_committer_emails
+          batch = fetch_commits_paginated(repo_dir, offset, batch_size, since, target)
+
+          cleaned_batch = batch.map do |commit|
+            commit.transform_values do |value|
+              value.is_a?(String) ? value.gsub("\u0000", '') : value
+            end
           end
-        end
-        
-        # Deduplicate by SHA to prevent PG::CardinalityViolation
-        cleaned_batch = cleaned_batch.uniq { |c| c[:sha] }
-        
-        if cleaned_batch.any?
-          # Insert this batch
+
+          # Deduplicate by SHA to prevent PG::CardinalityViolation
+          cleaned_batch = cleaned_batch.uniq { |c| c[:sha] }
+
+          # A stored commit never changes, so rows that already exist are skipped rather than rewritten.
           cleaned_batch.each_slice(1000) do |chunk|
-            Commit.upsert_all(
-              chunk,
-              unique_by: [:repository_id, :sha],
-              returning: false
-            )
+            Commit.insert_all(chunk, unique_by: [:repository_id, :sha], returning: false)
           end
+
+          # A committer hidden while this page was being read and written was not redacted in it.
+          @hidden_committer_emails = @hidden_committer_rows = nil
+          hidden_since = hidden_committer_emails - hidden_before
+          commits.where(sha: cleaned_batch.map { |c| c[:sha] }).redact_identities(hidden_since) if hidden_since.any?
+
+          total_processed += cleaned_batch.size
+          offset += batch_size
+          out_of_time = (Time.now - start_time) >= sync_time_limit
         end
-        
-        total_processed += cleaned_batch.size
-        offset += batch_size
-        
-        # Continue until we get an empty batch
-        # (Don't stop on batch.size < batch_size as that's still valid)
+
+        if offset >= commits_to_read
+          # Commits added after a resumed read began are still unread, and stay marked as such.
+          unread = target == head_sha ? nil : head_sha
+          update_columns(stored_commits_sha: target, commits_scan_sha: unread, commits_scan_offset: unread && 0)
+        else
+          update_columns(commits_scan_sha: target, commits_scan_offset: offset)
+        end
       end
-      
-      # Update the last synced commit to HEAD
-      head_sha = `git #{git_dir_arg(repo_dir)} rev-parse HEAD`.strip
-      if head_sha.present?
-        update_columns(
-          last_synced_commit: head_sha,
-          last_synced_at: Time.current
-        )
-      end
-      
+
+      synced = { last_synced_commit: head_sha, last_synced_at: Time.current }
+      # Nothing is left to read, so a marker from an abandoned read would only cause more clones.
+      synced.merge!(commits_scan_sha: nil, commits_scan_offset: nil) if !store_commits? || stored_commits_sha == head_sha
+      update_columns(synced)
+
       total_processed
     rescue => e
       Rails.logger.error "Error syncing commits for #{full_name}: #{e.message}"
       raise SyncError, "Failed to sync commits for #{full_name}: #{e.message}"
     end
   end
-  
-  # OLD METHOD - should not be used
-  def sync_commits_from_dir(repo_dir)
-    # Sync commits using already cloned repository directory
-    start_time = Time.now
-    timeout_duration = 300 # 5 minutes
-    total_processed = 0
-    
-    begin
-      # Get date range
-      oldest_commit_date = get_oldest_commit_date(repo_dir)
-      newest_commit_date = get_newest_commit_date(repo_dir)
-      
-      Rails.logger.info "Incremental sync for #{full_name}: repo oldest=#{oldest_commit_date}, newest=#{newest_commit_date}"
-      
-      return nil if oldest_commit_date.nil? || newest_commit_date.nil?
-      
-      # Count total commits in the repository
-      total_repo_commits = count_commits_in_repo(repo_dir)
-      Rails.logger.info "Repository has #{total_repo_commits} total commits"
-      
-      # Get existing commit count
-      existing_commits = commits.count
-      Rails.logger.info "Database has #{existing_commits} existing commits for this repo"
-      
-      if existing_commits >= total_repo_commits
-        Rails.logger.info "All commits already synced (#{existing_commits} >= #{total_repo_commits})"
-        return true
-      end
-      
-      # Process commits in date chunks
-      current_date = oldest_commit_date.to_date
-      end_date = newest_commit_date.to_date
-      
-      while current_date <= end_date && (Time.now - start_time) < timeout_duration
-        chunk_end = [current_date + 30.days, end_date].min
-        
-        batch = fetch_commits_by_date_range(repo_dir, current_date, chunk_end)
-        
-        if batch.any?
-          # Clean and insert batch
-          cleaned_batch = batch.map do |commit|
-            commit.transform_values do |value|
-              value.is_a?(String) ? value.gsub("\u0000", '') : value
-            end
-          end
-          
-          # Deduplicate by SHA to prevent PG::CardinalityViolation
-          cleaned_batch = cleaned_batch.uniq { |c| c[:sha] }
-          
-          Rails.logger.info "Batch had #{batch.size} commits, #{cleaned_batch.size} after deduplication"
-          
-          if cleaned_batch.any?
-            Commit.upsert_all(
-              cleaned_batch,
-              unique_by: [:repository_id, :sha],
-              returning: false
-            )
-          end
-          
-          total_processed += cleaned_batch.size
-        end
-        
-        current_date = chunk_end + 1.day
-      end
-      
-      # Update last synced commit
-      latest_sha = `git -C #{repo_dir.shellescape} rev-parse HEAD`.strip
-      update_column(:last_synced_commit, latest_sha) if latest_sha.present?
-      
-      Rails.logger.info "Processed #{total_processed} commits in #{(Time.now - start_time).round(2)}s"
-      
-      if (Time.now - start_time) >= timeout_duration
-        Rails.logger.info "Sync timed out after processing #{total_processed} commits"
-        :timeout
-      else
-        true
-      end
-    rescue => e
-      Rails.logger.error "Error syncing commits from dir: #{e.message}"
-      raise
+
+  def commit_ancestor?(dir, sha, descendant = 'HEAD')
+    return false unless sha.match?(/\A\h{40,64}\z/)
+    _output, _error, status = git_command(*git_dir_args(dir), 'merge-base', '--is-ancestor', sha, descendant)
+    status.success?
+  end
+
+  def sync_time_limit
+    300
+  end
+
+  def commit_batch_size(commits_to_read)
+    if commits_to_read > 100000
+      10000
+    elsif commits_to_read > 50000
+      5000
+    elsif commits_to_read > 10000
+      2000
+    else
+      1000
     end
   end
-  
-  def sync_commits_regular
-    Timeout.timeout(300) do
-      commit_hashes = fetch_commits
-      return if commit_hashes.empty?
-      
-      # Clean commit data to remove null bytes
-      commit_hashes = commit_hashes.map do |commit|
-        commit.transform_values do |value|
-          if value.is_a?(String)
-            value.gsub("\u0000", '')
-          else
-            value
-          end
-        end
-      end
-      
-      # Batch insert for better performance
-      commit_hashes.each_slice(1000) do |batch|
-        Commit.upsert_all(
-          batch,
-          unique_by: [:repository_id, :sha],
-          returning: false
-        )
-      end
-      
-      # Update last synced commit
-      if commit_hashes.any?
-        update_column(:last_synced_commit, commit_hashes.first[:sha])
-      end
-    end
-  rescue Timeout::Error => e
-    Rails.logger.error "Sync commits timeout for #{full_name} after 5 minutes"
-    raise TimeoutError, "Sync commits timed out for #{full_name} after 5 minutes"
-  rescue => e
-    Rails.logger.error "Error syncing commits for #{full_name}: #{e.message}"
-    # For other errors, we might want to retry, so we still raise
-    raise SyncError, "Failed to sync commits for #{full_name}: #{e.message}"
+
+  def count_commits_in_repo(dir, since = nil, upto = 'HEAD')
+    output, error, status = git_command(*git_dir_args(dir), 'rev-list', '--count', since ? "#{since}..#{upto}" : upto)
+    raise SyncError, "git rev-list failed for #{full_name}: #{error}" unless status.success?
+    output.strip.to_i
   end
   
-  def sync_commits_incremental
-    start_time = Time.now
-    timeout_duration = 300 # 5 minutes
-    total_processed = 0
-    
-    Dir.mktmpdir do |dir|
-      # Benchmark: Clone repository
-      clone_start = Time.now
-      clone_repository(dir)
-      repo_dir = File.join(dir, "repo")
-      clone_duration = Time.now - clone_start
-      Rails.logger.info "[BENCHMARK] Clone repository #{full_name}: #{clone_duration.round(2)}s"
-      
-      # Benchmark: Get date range
-      date_range_start = Time.now
-      oldest_commit_date = get_oldest_commit_date(repo_dir)
-      newest_commit_date = get_newest_commit_date(repo_dir)
-      date_range_duration = Time.now - date_range_start
-      Rails.logger.info "[BENCHMARK] Get date range: #{date_range_duration.round(2)}s"
-      
-      Rails.logger.info "Incremental sync for #{full_name}: repo oldest=#{oldest_commit_date}, newest=#{newest_commit_date}"
-      
-      if oldest_commit_date.nil? || newest_commit_date.nil?
-        Rails.logger.error "Date range is nil, returning early"
-        return nil
-      end
-      
-      # Count total commits in the repository (FAST!)
-      count_start = Time.now
-      total_repo_commits = count_commits_in_repo(repo_dir)
-      count_duration = Time.now - count_start
-      Rails.logger.info "[BENCHMARK] Count commits in repo: #{count_duration.round(2)}s"
-      Rails.logger.info "Repository has #{total_repo_commits} total commits"
-      
-      if total_repo_commits > 100000
-        Rails.logger.warn "WARNING: Very large repository with #{total_repo_commits} commits!"
-        Rails.logger.warn "Consider using a different sync strategy or increasing timeout"
-      elsif total_repo_commits > 50000
-        Rails.logger.warn "WARNING: Large repository with #{total_repo_commits} commits - sync may take a while"
-      end
-      
-      # Adjust batch size based on repo size
-      batch_size = if total_repo_commits > 100000
-        10000  # Larger batches for huge repos
-      elsif total_repo_commits > 50000
-        5000
-      else
-        2000  # Smaller batches for normal repos
-      end
-      Rails.logger.info "Using batch size: #{batch_size}"
-      
-      # Check what we already have in the database
-      existing_count = commits.count
-      
-      Rails.logger.info "Found #{existing_count} existing commits in database"
-      Rails.logger.info "Repository has #{total_repo_commits} total commits"
-      
-      # Quick check: if we already have all commits, we're done
-      if existing_count >= total_repo_commits
-        Rails.logger.info "Already have all commits (#{existing_count} in DB, #{total_repo_commits} in repo)"
-        
-        # Just update the last_synced_commit to current HEAD
-        head_sha = `git #{git_dir_arg(repo_dir)} rev-parse HEAD`.strip
-        if head_sha.present?
-          update_columns(
-            last_synced_commit: head_sha,
-            last_synced_at: Time.current
-          )
-        end
-        return existing_count
-      end
-      
-      Rails.logger.info "Need to sync commits (have #{existing_count}, repo has #{total_repo_commits})"
-      
-      # Process commits in batches using --skip and -n (FAST!)
-      # The database upsert will handle duplicates automatically
-      Rails.logger.info "Fetching commits for #{full_name} in batches"
-      
-      # batch_size is already set above based on repo size
-      offset = 0  # Always start from 0 to get newest commits first
-      
-      loop do
-        # Fetch a batch of commits
-        fetch_start = Time.now
-        batch = fetch_commits_paginated(repo_dir, offset, batch_size, last_synced_commit)
-        fetch_duration = Time.now - fetch_start
-        
-        break if batch.empty?
-        
-        Rails.logger.info "[BENCHMARK] Fetched batch of #{batch.size} commits (offset #{offset}) in #{fetch_duration.round(2)}s"
-        
-        # Clean the batch
-        clean_start = Time.now
-        cleaned_batch = batch.map do |commit|
-          commit.transform_values do |value|
-            value.is_a?(String) ? value.gsub("\u0000", '') : value
-          end
-        end
-        clean_duration = Time.now - clean_start
-        Rails.logger.info "[BENCHMARK] Cleaned #{batch.size} commits in #{clean_duration.round(3)}s"
-        
-        # Insert this batch
-        db_start = Time.now
-        cleaned_batch.each_slice(1000) do |chunk|
-          Commit.upsert_all(
-            chunk,
-            unique_by: [:repository_id, :sha],
-            returning: false
-          )
-        end
-        db_duration = Time.now - db_start
-        Rails.logger.info "[BENCHMARK] Inserted #{batch.size} commits to DB in #{db_duration.round(2)}s"
-        
-        total_processed += batch.size
-        offset += batch_size
-        
-        # Stop if we got less than batch_size (means we're at the end)
-        break if batch.size < batch_size
-      end
-      
-      # Get the most recent commit we actually synced
-      # Don't use HEAD because we might not have synced all commits
-      last_synced = commits.order('timestamp DESC').first
-      
-      # Update tracking info with the actual last synced commit
-      if last_synced
-        update_columns(
-          last_synced_commit: last_synced.sha,
-          last_synced_at: Time.current
-        )
-        Rails.logger.info "Updated last_synced_commit to #{last_synced.sha}"
-      end
-      
-      total_duration = Time.now - start_time
-      Rails.logger.info "[BENCHMARK] Total sync time for #{full_name}: #{total_duration.round(2)}s for #{total_processed} commits"
-      Rails.logger.info "[BENCHMARK] Average: #{(total_duration / total_processed * 1000).round(2)}ms per commit" if total_processed > 0
-      Rails.logger.info "Successfully synced #{total_processed} commits for #{full_name}"
-      total_processed
-    end
-  rescue => e
-    Rails.logger.error "Error in incremental sync for #{full_name}: #{e.message}"
-    raise SyncError, "Failed to sync commits incrementally for #{full_name}: #{e.message}"
-  end
-  
-  def count_commits_in_repo(dir)
-    # Use rev-list --count which is VERY fast
-    output, _error, status = git_command(*git_dir_args(dir), 'rev-list', '--count', 'HEAD')
-    status.success? ? output.strip.to_i : 0
-  rescue => e
-    Rails.logger.error "Failed to count commits: #{e.message}"
-    0
-  end
-  
-  def get_oldest_commit_date(dir)
-    # Use head -1 instead of -n 1 because --reverse with -n 1 doesn't work properly
-    output = `git #{git_dir_arg(dir.shellescape)} log --reverse --format=%aI 2>&1 | head -1`.strip
-    
-    if output.empty? || output.include?("fatal:")
-      Rails.logger.error "Failed to get oldest commit date for #{full_name}: #{output}"
-      return nil
-    end
-    
-    Time.parse(output)
-  rescue => e
-    Rails.logger.error "Error parsing oldest commit date for #{full_name}: #{e.message}"
-    nil
-  end
-  
-  def get_newest_commit_date(dir)
-    output = `git #{git_dir_arg(dir.shellescape)} log --format=%aI -n 1 2>&1`.strip
-    
-    if $?.exitstatus != 0
-      Rails.logger.error "Failed to get newest commit date for #{full_name}: #{output}"
-      return nil
-    end
-    
-    return nil if output.empty?
-    Time.parse(output)
-  rescue => e
-    Rails.logger.error "Error parsing newest commit date for #{full_name}: #{e.message}"
-    nil
-  end
-  
-  def fetch_commits_paginated(dir, offset, limit, after_sha = nil)
+  def fetch_commits_paginated(dir, offset, limit, after_sha = nil, upto = 'HEAD')
     format = "%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce%x00%aI%x00%B"
     
     # Build command with pagination
@@ -1291,15 +845,14 @@ class Repository < ApplicationRecord
       "-z",  # NUL-delimited output
       "--skip=#{offset}",
       "-n", limit.to_s,
-      "HEAD"
+      after_sha ? "#{after_sha}..#{upto}" : upto
     ]
     
     require 'open3'
     output, stderr, status = Open3.capture3(*git_cmd)
     
     unless status.exitstatus == 0
-      Rails.logger.error "Git log failed: exit #{status.exitstatus}, stderr: #{stderr}"
-      return []
+      raise SyncError, "git log failed for #{full_name}: exit #{status.exitstatus}, stderr: #{stderr}"
     end
     
     # Parse the output
@@ -1307,79 +860,7 @@ class Repository < ApplicationRecord
     
     commits
   end
-  
-  def fetch_all_commits_fast(dir, after_sha = nil)
-    format = "%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce%x00%aI%x00%B"
-    
-    # Build command - get ALL commits without date filtering
-    git_cmd = ["git"] + git_dir_args(dir) + [
-      "log",
-      "--format=#{format}",
-      "--numstat", "-z"
-      # Removed --all since we clone with --single-branch
-    ]
-    
-    # If we have a last synced commit, only get newer ones
-    if after_sha && commits.exists?(sha: after_sha)
-      git_cmd << "#{after_sha}..HEAD"
-    end
-    
-    require 'open3'
-    output, _stderr, status = Open3.capture3(*git_cmd)
-    
-    unless status.exitstatus == 0
-      Rails.logger.error "Git log failed: exit #{status.exitstatus}"
-      return []
-    end
-    
-    # Parse the output
-    parse_commit_output(output)
-  end
-  
-  def parse_commit_output(output)
-    output = output.force_encoding('UTF-8')
-    unless output.valid_encoding?
-      output = output.encode('UTF-8', invalid: :replace, undef: :replace, replace: '?')
-    end
-    
-    commits = []
-    repo_id = id
-    
-    # Split by NUL and process in groups of 8 fields per commit
-    fields = output.chomp("\0").split("\0")
-    
-    # Process each group of 8 fields as a commit
-    i = 0
-    while i + 7 < fields.length
-      sha = fields[i]
-      parents = fields[i + 1]
-      author_name = fields[i + 2]
-      author_email = fields[i + 3]
-      committer_name = fields[i + 4]
-      committer_email = fields[i + 5]
-      timestamp = fields[i + 6]
-      message = fields[i + 7]
-      
-      cleaned_message = message.strip
-      
-      commits << {
-        repository_id: repo_id,
-        sha: sha,
-        message: cleaned_message,
-        timestamp: timestamp,
-        merge: parents && parents.include?(' '),
-        author: "#{author_name} <#{author_email}>",
-        committer: "#{committer_name} <#{committer_email}>",
-        stats: [0, 0, 0],  # No stats without numstat
-        co_author_email: Commit.extract_co_author_from_message(cleaned_message)
-      }
-      
-      i += 8
-    end
-    
-    commits
-  end
-  
+
   def parse_commit_output(output)
     output = output.force_encoding('UTF-8')
     unless output.valid_encoding?
@@ -1390,7 +871,8 @@ class Repository < ApplicationRecord
     repo_id = id
     
     # With -z flag and NUL format, parse carefully
-    fields = output.chomp("\0").split("\0")
+    # The limit keeps the empty last field of a commit whose message is empty.
+    fields = output.chomp("\0").split("\0", -1)
     
     i = 0
     while i < fields.length
@@ -1447,139 +929,6 @@ class Repository < ApplicationRecord
     end
 
     redact_commits(commits)
-  end
-
-  def fetch_commits_by_date_range(dir, since_date, until_date)
-    format = "%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce%x00%aI%x00%B"
-    
-    # Build command as array for safety (no shell interpolation)
-    git_cmd = ["git"] + git_dir_args(dir) + [
-      "log",
-      "--format=#{format}",
-      "--numstat", "-z",
-      "--since=#{since_date.iso8601}",
-      "--until=#{until_date.iso8601}"
-      # Removed --all since we clone with --single-branch
-    ]
-    
-    # Benchmark: Git command execution
-    require 'open3'
-    output, _stderr, status = Open3.capture3(*git_cmd)
-    git_duration = Time.now - git_start
-    Rails.logger.info "[BENCHMARK] Git log command (#{since_date.to_date} to #{until_date.to_date}): #{git_duration.round(3)}s, output size: #{output.bytesize} bytes"
-    
-    # Log if there's an error
-    if status.exitstatus != 0
-      Rails.logger.error "Git log failed for #{since_date} to #{until_date}: #{output}"
-      return []
-    end
-    
-    # Force UTF-8 encoding and replace invalid characters
-    output = output.force_encoding('UTF-8')
-    unless output.valid_encoding?
-      output = output.encode('UTF-8', invalid: :replace, undef: :replace, replace: '?')
-    end
-    
-    commits = []
-    repo_id = id
-    
-    # Use same NUL parsing as other methods
-    fields = output.chomp("\0").split("\0")
-    
-    i = 0
-    while i < fields.length
-      # Need at least 8 fields for a complete commit
-      break if i + 7 >= fields.length
-      
-      sha = fields[i]
-      parents = fields[i + 1]
-      author_name = fields[i + 2]
-      author_email = fields[i + 3]
-      committer_name = fields[i + 4]
-      committer_email = fields[i + 5]
-      timestamp = fields[i + 6]
-      message = fields[i + 7]
-      
-      # Move to next set of fields
-      i += 8
-      
-      additions = 0
-      deletions = 0  
-      files = 0
-      
-      # Skip numstat parsing if present (would be in fields[i] if exists)
-      if i < fields.length && fields[i].match(/^\d+\t\d+\t/)
-        # Has numstat, skip it
-        i += 1
-      end
-      
-      cleaned_message = message.strip
-      
-      commits << {
-        repository_id: repo_id,
-        sha: sha,
-        message: cleaned_message,
-        timestamp: timestamp,
-        merge: parents.include?(' '),
-        author: "#{author_name} <#{author_email}>",
-        committer: "#{committer_name} <#{committer_email}>",
-        stats: [additions, deletions, files],
-        co_author_email: Commit.extract_co_author_from_message(cleaned_message)
-      }
-    end
-    
-    commits
-  end
-  
-  def sync_commits_streaming
-    Timeout.timeout(300) do
-      latest_sha = nil
-      total_processed = 0
-      
-      fetch_commits_in_batches do |batch|
-        next if batch.empty?
-        
-        # Track the latest commit SHA from first batch
-        latest_sha ||= batch.first[:sha]
-        
-        # Clean commit data to remove null bytes
-        cleaned_batch = batch.map do |commit|
-          commit.transform_values do |value|
-            if value.is_a?(String)
-              value.gsub("\u0000", '')
-            else
-              value
-            end
-          end
-        end
-        
-        # Efficient bulk insert with conflict resolution
-        Commit.upsert_all(
-          cleaned_batch,
-          unique_by: [:repository_id, :sha],
-          returning: false
-        )
-        
-        total_processed += batch.size
-        Rails.logger.info "Processed #{total_processed} commits for #{full_name}"
-      end
-      
-      # Update last synced commit
-      if latest_sha
-        update_columns(
-          last_synced_commit: latest_sha,
-          last_synced_at: Time.current
-        )
-      end
-      
-      total_processed
-    end
-  rescue Timeout::Error => e
-    Rails.logger.error "Sync commits streaming timeout for #{full_name} after 5 minutes"
-    raise TimeoutError, "Sync commits streaming timed out for #{full_name} after 5 minutes"
-  rescue => e
-    Rails.logger.error "Error in streaming sync for #{full_name}: #{e.message}"
-    raise SyncError, "Failed to sync commits (streaming) for #{full_name}: #{e.message}"
   end
 
   def committer_records

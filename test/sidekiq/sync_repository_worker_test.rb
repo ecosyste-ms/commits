@@ -57,7 +57,7 @@ class SyncRepositoryWorkerTest < ActiveSupport::TestCase
   end
 
   test 'push jobs skip unchanged HEADs and let Sidekiq retry failed lookups without cloning' do
-    repository = create(:repository, :with_commits, last_synced_commit: 'a' * 40)
+    repository = create(:repository, :with_commits, last_synced_commit: 'a' * 40, stored_commits_sha: 'a' * 40)
     Repository.stubs(:find_by_id).with(repository.id).returns(repository)
     repository.stubs(:sync_details)
     repository.expects(:git_command).with('ls-remote', repository.git_clone_url, 'HEAD').twice

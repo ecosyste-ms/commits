@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_17_120000) do
+ActiveRecord::Schema[8.1].define(version: 2027_01_01_200000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
   enable_extension "pgcrypto"
@@ -129,6 +129,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_17_120000) do
     t.integer "total_commits"
     t.integer "total_committers"
     t.datetime "updated_at", null: false
+    t.string "stored_commits_sha"
+    t.string "commits_scan_sha"
+    t.integer "commits_scan_offset"
     t.index "host_id, lower((full_name)::text)", name: "index_repositories_on_host_id_lower_full_name", unique: true
     t.index ["host_id", "owner"], name: "index_repositories_on_host_id_and_owner"
     t.index ["last_synced_at"], name: "index_repositories_visible_last_synced_at", order: :desc, where: "((status IS NULL) AND (last_synced_at IS NOT NULL) AND (total_commits IS NOT NULL))"
